@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "zatrun": {"command": "python", "args": ["market.py"]}
+  }
+}

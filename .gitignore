@@ -1,0 +1,8 @@
+# wallets and secrets: never commit
+wallets/
+*.seed
+.env
+*.env
+node_modules/
+__pycache__/
+.venv/

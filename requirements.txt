@@ -1,0 +1,2 @@
+# agent machine only; provider.py is stdlib only
+mcp>=1.2,<2
