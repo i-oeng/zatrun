@@ -6,3 +6,4 @@ wallets/
 node_modules/
 __pycache__/
 .venv/
+payments.json

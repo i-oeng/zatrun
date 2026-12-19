@@ -6,7 +6,11 @@ GET  /info                           name, models, price, address (for the regis
 """
 import json
 import os
+import re
 import secrets
+import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -19,15 +23,44 @@ MODELS = os.environ.get("MODELS", "qwen3:8b").split(",")
 OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 JOB_TTL = 900  # seconds to pay and fetch; one Zcash confirmation is about 75 s
 MAX_BODY = 100_000
+WALLET = os.environ.get("WALLET", "")  # this provider's zcash-devtool wallet dir; payments are checked there
+DEVTOOL = os.environ.get("DEVTOOL", "zcash-devtool")
+FAKE_PAY = os.environ.get("FAKE_PAY") == "1"  # dev only: accept any txid starting with "fake"
 
 jobs = {}  # shortcut: in memory, lost on restart; move to sqlite if jobs must survive restarts
 lock = threading.Lock()
+wallet_lock = threading.Lock()  # one devtool run on the wallet at a time
+
+# outputs of this tx received by our account with memo == job id, and the height the tx was mined at
+PAID = """SELECT o.value, t.mined_height FROM v_tx_outputs o
+          JOIN v_transactions t ON t.txid = o.txid AND t.account_uuid = o.to_account_uuid
+          WHERE o.txid = ? AND o.memo = ? AND NOT o.is_change"""
+
+
+def devtool(step):
+    try:
+        r = subprocess.run([DEVTOOL, "wallet", "-w", WALLET, step], capture_output=True, text=True, timeout=120)
+        if r.returncode:
+            print(f"wallet {step} failed: {r.stderr.strip()[-300:]}", flush=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"wallet {step} failed: {e}", flush=True)
 
 
 def is_paid(job_id, txid, price):
-    # shortcut: fake verifier until zingo-cli works (Dec 13); real one finds a received note
-    # with memo == job_id, value >= price, 1+ confirmation, in this provider's own wallet
-    return txid.startswith("fake")
+    """True once txid is mined (1+ confirmation) and pays this wallet >= price with memo == job_id."""
+    if FAKE_PAY:
+        return txid.startswith("fake")
+    if not re.fullmatch(r"[0-9a-f]{64}", txid):
+        return False
+    with wallet_lock:
+        devtool("sync")
+        devtool("enhance")  # sync reads compact blocks, which carry no memos; enhance fetches the full txs
+        db = sqlite3.connect(f"file:{WALLET}/data.sqlite?mode=ro", uri=True)
+        try:  # the wallet stores txids in internal byte order, the reverse of the hex users see
+            rows = db.execute(PAID, (bytes.fromhex(txid)[::-1], job_id.encode())).fetchall()
+        finally:
+            db.close()
+    return bool(rows) and all(h is not None for _, h in rows) and sum(v for v, _ in rows) >= price
 
 
 def run_model(model, prompt):
@@ -79,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) != 3 or parts[0] != "jobs" or parts[2] != "result":
             return self.reply(404, {"error": "not found"})
         job_id = parts[1]
-        with lock:  # check and claim in one step so one payment delivers one result
+        with lock:
             job = jobs.get(job_id)
             if not job:
                 return self.reply(404, {"error": "unknown job"})
@@ -87,7 +120,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(409, {"error": "already delivered"})
             if time.time() - job["created"] > JOB_TTL:
                 return self.reply(410, {"error": "job expired"})
-            if not is_paid(job_id, str(req.get("txid", "")), job["price"]):
+        paid = is_paid(job_id, str(req.get("txid", "")), job["price"])  # slow (wallet sync): outside the lock
+        with lock:  # claim in one step so one payment delivers one result
+            if job["used"]:
+                return self.reply(409, {"error": "already delivered"})
+            if not paid:
                 return self.reply(402, challenge(job_id))
             job["used"] = True
         try:
@@ -99,6 +136,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if not FAKE_PAY and not (WALLET and PAY_TO):
+        sys.exit("set WALLET (zcash-devtool wallet dir) and PAY_TO (its address), or FAKE_PAY=1 for dev")
     port = int(os.environ.get("PORT", "8402"))
-    print(f"provider {NAME} on :{port}, models {MODELS}, {PRICE_ZATS} zats/job")
+    print(f"provider {NAME} on :{port}, models {MODELS}, {PRICE_ZATS} zats/job"
+          + (", FAKE payments" if FAKE_PAY else f", wallet {WALLET}"), flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

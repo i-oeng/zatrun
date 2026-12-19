@@ -4,6 +4,7 @@ import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 import market
 import provider
@@ -13,6 +14,8 @@ class MarketTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         provider.run_model = lambda model, prompt: f"{model}: {prompt[::-1]}"
+        provider.FAKE_PAY = True
+        provider.PAY_TO = "utest1" + "q" * 60
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), provider.Handler)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         reg = [{"name": "dead", "url": "http://127.0.0.1:1"},
@@ -20,11 +23,14 @@ class MarketTest(unittest.TestCase):
         fd, market.REGISTRY = tempfile.mkstemp(suffix=".json")
         with os.fdopen(fd, "w") as f:
             json.dump(reg, f)
+        market.LEDGER = market.REGISTRY + ".ledger"
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
         os.remove(market.REGISTRY)
+        if os.path.exists(market.LEDGER):
+            os.remove(market.LEDGER)
 
     def test_list_skips_dead_and_filters_model(self):
         found = market.list_providers()
@@ -48,6 +54,28 @@ class MarketTest(unittest.TestCase):
             market.request_job("nobody", "qwen3:8b", "x")
         with self.assertRaisesRegex(ValueError, "400"):
             market.request_job("live", "gpt-9", "x")
+
+    def test_pay(self):
+        calls = []
+
+        def wallet(*args):
+            calls.append(args)
+            return "Sending transaction...\n" + "ab" * 32 + "\n" if args[0] == "send" else ""
+
+        with mock.patch.object(market, "devtool", wallet):
+            paid = market.pay("live", "job-pay1", 10000)
+            self.assertEqual(paid["txid"], "ab" * 32)
+            self.assertEqual(calls[-1], ("send", "-i", market.IDENTITY, "--address", provider.PAY_TO,
+                                         "--value", "10000", "--memo", "job-pay1"))
+            self.assertEqual(market.pay("live", "job-pay1", 10000), paid)  # retry returns the first payment
+            self.assertEqual(len(calls), 2)  # sync + send, nothing more
+            with self.assertRaisesRegex(ValueError, "cap"):
+                market.pay("live", "job-pay2", market.MAX_PAY + 1)
+            with self.assertRaisesRegex(ValueError, "job_id"):
+                market.pay("live", "job; rm -rf ~", 10000)
+            with self.assertRaisesRegex(ValueError, "unknown provider"):
+                market.pay("nobody", "job-pay3", 10000)
+            self.assertEqual(len(calls), 2)
 
     def test_zec_is_exact(self):
         self.assertEqual(market.zec(10000), "0.00010000")

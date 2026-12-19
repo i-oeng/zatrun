@@ -7,7 +7,7 @@ Name: **zatrun** (pay zats, the smallest ZEC unit, per run). Repo: https://githu
 ## Event facts
 
 - Build Day: **Sat Dec 19, 2026**, Network School, Astana. Check-in 11:00 (UTC+5).
-- Submit during Build Day: repo link judges can access, the exact commit to review, one category. No changes after the deadline. No presentation required.
+- Submit by **Sun Dec 20, 23:59 (UTC+5)** (Build Weekend starts Sat Dec 19, 11:00): demo video of 3 min or less posted in the Telegram Submission topic (t.me/zcashkz/595), then the /submit form with the video post link, a repo judges can access (README at root, site template), and the full commit hash. Each member registers on Luma with the same email; the form needs a +7 phone. No changes after the deadline.
 - Category: **Payments, Finance & Commerce** ($700 pool: $400 / $200 / $100). Covers their "AI Agent Payments" and "marketplace" ideas.
 - Minimum to win: 80 for 1st, 70 for 2nd, 60 for 3rd.
 - Starting early is allowed. README must say what was built before the event, what was reused, and where AI wrote major parts.
@@ -78,6 +78,13 @@ Zcash blocks take about 75 s. v1 waits for 1 confirmation per job (same rule Cip
 3. Leak comparison: a public x402 payment on a Base block explorer (API, amount, time all visible) next to our testnet tx on a Zcash explorer (nothing visible).
 4. Provider opens earnings view; owner opens audit view. Each sees only their side.
 
+## Status (Dec 18)
+
+- Done: provider node with the **real verifier** (zcash-devtool wallet: `sync`, `enhance`, then one read-only SQL query on `data.sqlite`: output of the txid to us, memo = job id, value >= price, mined), market MCP tools plus **`pay`** (cap, registered address only, no-double-pay ledger `payments.json`), README in the site template, `scripts/setup.sh` (builds devtool, makes a wallet), 10 unit tests.
+- Live: provider A runs on xixi (`~/zbuild/zatrun/provider.py`, wallet provider-a, log `~/zbuild/provider-a.log`, port 8402, reached over Tailscale at 100.66.162.70). Agent wallet stays on xixi; `market.py` reaches it with `DEVTOOL="ssh xixi ..."` (`.mcp.json`). Agent funds split into 10 notes (fan-out) so jobs can be paid back to back.
+- First paid job through the tools: tx `63c8236e...cd05`, verified 26 s after `pay`; model step failed only because Ollama on xixi was stopped (needs `sudo systemctl start ollama`).
+- Issues #2 to #6 assigned to LDR0101; #1 closed with the go/no-go result.
+
 ## Who does what
 
 - **Person A, payments:** wallets, faucet, provider payment verification, prepaid credit, dashboards.
@@ -88,7 +95,7 @@ Zcash blocks take about 75 s. v1 waits for 1 confirmation per job (same rule Cip
 | Day | Person A | Person B |
 |---|---|---|
 | **Sat Dec 12** | Pre-showcase at Network School: pitch, ask organizers about testnet demo on the day. Run `scripts/setup_xixi.sh` (zingo-cli build). | Same pitch. Start provider node skeleton (402 challenge, Ollama call) with a fake verifier. |
-| **Sun Dec 13** | **GO / NO-GO:** 3 testnet wallets (agent, provider A, provider B), test ZEC from fauzec.com, shielded send with memo, provider sees memo, watch-only wallet from UFVK sees it. Try zshield-mcp `testnet` mode. | Registry + `list_providers` / `request_job` / `fetch_result` MCP tools against the fake verifier. |
+| **Sun Dec 13** | **GO / NO-GO:** 3 testnet wallets (agent, provider A, provider B), test ZEC from fauzec.com, shielded send with memo, provider sees memo, watch-only wallet from UFVK sees it. Try zshield-mcp `testnet` mode. **Result: GO** (with zcash-devtool, not zingo-cli). Valar drip 0.125 TAZ landed in the Ironwood pool, spendable after 10 confs (~9 min). Agent sent 10000 zats + memo `job-gonogo-2abd6bb9` to provider-a (tx `e84c0359...3f06`, fee 2000 zats), mined at 4,740,126 about a minute later. provider-a saw the memo after `sync` + `enhance` (compact blocks carry no memo). Watch-only agent from UFVK sees the payment and memo. zshield-mcp skipped: it wraps zingo-cli. | Registry + `list_providers` / `request_job` / `fetch_result` MCP tools against the fake verifier. |
 | Mon Dec 14 | Real verifier: find note by memo, check amount, 1 confirmation, replay guard. | Wire tools to Claude; first fake-paid job end to end. |
 | Tue Dec 15 | **First real paid job end to end on testnet.** | Provider B on the friend's machine; pricing per model. |
 | Wed Dec 16 | Prepaid credit. | Demo task and prompts; failure handling (timeout, underpaid, expired job). |
@@ -99,7 +106,7 @@ Zcash blocks take about 75 s. v1 waits for 1 confirmation per job (same rule Cip
 ## Fallbacks
 
 - zingo-cli will not build or sync on testnet: try the Zipher CLI (linked from CipherPay's README) or zkool. Decide by end of Dec 13.
-- zshield-mcp testnet mode broken: own `pay` tool that shells out to `zingo-cli send`, with a per-call cap and allowlist in 30 lines.
+- zshield-mcp testnet mode broken: own `pay` tool that shells out to `zingo-cli send`, with a per-call cap and allowlist in 30 lines. (Happened: both fallbacks taken, the pay tool and the verifier shell out to `zcash-devtool` instead.)
 - GPU busy (the AMD runs and the resell bot's Ollama share the 8 GB card): provider A serves a small model or runs at night.
 - Live network trouble on Build Day: backup recording of the full flow.
 
@@ -112,7 +119,11 @@ Zcash blocks take about 75 s. v1 waits for 1 confirmation per job (same rule Cip
 ## Open questions
 
 - Which testnet lightwalletd server does zingo-cli pick, and is it stable?
-- How to export a UFVK from zingo-cli (not in README; check `help`).
+- ~~How to export a UFVK~~: `export_ufvk`. Verifier can use `messages <job_id>` (filters memos by text). Every session needs `--online` (first boot is offline by design); use `--chain testnet --data-dir ~/zbuild/wallets/<name>`.
+- zingo-cli (every release since July 2026) goes online only through the Nym mixnet. The campus network blocks Nym gateways (`ws://<gw>:9000` gets a 503 filter page), so xixi cannot go online from campus. Testnet wallets agent, provider-a, provider-b live in WSL (Ubuntu 24.04) on the agent PC at `~/zbuild/wallets/`, using xixi's binary copied over. Superseded by the devtool switch below: devtool needs no Nym, so all wallets now live on xixi.
+- **Wallet switch (Dec 13): zingo-cli is out, zcash-devtool is in.** Testnet activated NU8 (branch id `0x42e13092`) at 4,726,000 on Dec 11. zingolib dev (fe4d49e) pins `zcash_protocol 0.11.0`, which stops at NU7, so it cannot sync or send (NU8 for zingolib is only a draft PR, #3322, patched from a third-party fork). Official `zcash/zcash-devtool` main (8e760fe) knows NU8 and talks to lightwalletd directly, no Nym, so it runs on xixi from campus. Built at `~/zbuild/zcash-devtool/target/release/zcash-devtool` on xixi (2.5 min, needs glibc 2.39 only, so it also runs in WSL). Wallets agent, provider-a, provider-b restored from the zingo seeds (same addresses) at `xixi:~/zbuild/wallets/<name>`, mnemonic encrypted to `<name>.age`. Commands: `wallet -w <dir> sync | balance | list-tx | send -i <age> --address --value <zats> --memo`, `init-fvk --fvk <ufvk>` for watch-only.
+- **Testnet split (Dec 11):** zebrad 7.x forked at 4,726,000 and 8.0.0-rc.0 at 4,727,361; canonical block 4,727,361 starts `000007071846` (Zebra 8.0.0-rc.1 notes). `testnet.zec.rocks` (Zakura 1.9.3) is canonical (checked by hash). The fauzec faucet is on a fork: its 1 TAZ drip to agent (mined at 4,731,540 there) does not exist on the canonical chain. Use the Valar faucet (`faucet.testnet.valargroup.dev`, Zakura, 0.125 TAZ per IP per day) instead. Go/no-go script for devtool: agent pays provider-a 10000 zats with memo, provider-a and a watch-only agent (UFVK) must see it.
+- zingo-cli has an Orchard to Ironwood pool migration (`migrate`, `drain`, ZIP 318): which pool do testnet sends land in, and does `messages` see both?
 - Does zingo-cli list unconfirmed incoming notes?
 - Friend's machine: GPU or CPU only? Which models fit?
 - Team name.
