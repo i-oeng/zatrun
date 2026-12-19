@@ -2,7 +2,7 @@
 
 Pay zats per run: a private compute market where AI agents buy model inference from GPU owners and pay each job in shielded ZEC (Zcash testnet).
 
-Category: I. Payments, Finance & Commerce. Challenge: Overpay, Open for Business. Network: Zcash testnet only. Repo: https://github.com/i-oeng/zatrun
+Category: I. Payments, Finance & Commerce. Challenge: Overpay, Open for Business. Network: Zcash testnet only. Repo: https://github.com/i-oeng/zatrun. License: MIT (`LICENSE`).
 
 ## 1. Team
 
@@ -185,4 +185,5 @@ Video: to be added during Build Weekend.
 - **Built before the event (Dec 12 to 18 2026):** provider node, market MCP tools, verifier, pay tool, tests, setup script.
 - **Built during Build Weekend (Dec 19 to 20 2026):** prepaid credit and auto top-up, the Overpay backend, dashboards and sales log, the threat model, ZIP-321 payment links, provider choice under a price cap, pinned recipient addresses and the zcash.me check.
 - **Reused:** zcash-devtool (MIT or Apache-2.0) as the wallet, run as a separate program; the MCP Python SDK (MIT); Ollama (MIT); Overpay's inference API, called over HTTP (no SDK); the x402 v2 challenge format (we follow its shape, no code reused).
+- **License:** zatrun is MIT (`LICENSE`).
 - **AI:** most of the code, the tests and this README were written with Claude (Claude Code) under the team's direction; the team reviewed, ran and tested it on testnet.
