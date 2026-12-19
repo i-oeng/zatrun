@@ -135,6 +135,7 @@ Live on testnet (Dec 13 and Dec 18 2026):
 - Go/no-go payment: 10000 zats with memo `job-gonogo-2abd6bb9`, tx `e84c035994c2645525d9cba65cd00e64c57bb5c8b34d9ca04917e96966d73f06`, mined at height 4,740,126; the provider saw the memo, and a watch-only wallet from the agent's viewing key saw it too.
 - First paid job through the market tools: job `job-af0a6d7b93a2e6f9`, tx `63c8236ecd6f436be5c0cb724b575e37f67058dcccc01e021f3d195c3aabcd05`; the provider verified the payment 26 s after `pay` returned.
 - Overpay backend, live (Dec 19 2026): `run_overpay` placed real orders on `deepseek/deepseek-chat`; the answer came back in about 2 s and each order was charged about $0.00002 in Overpay credits.
+- Pay per job with a model answer, live (Dec 19 2026): job `job-e78a3bd0808c5b05` on the Overpay provider, 15000 zats, tx `5636a2cf132eedd5815bfe255f3a4d642cdd8ec3a92c4cb75bf4296c9478b8c3`. The agent's wallet synced and sent in 10 s; the answer came back 45 s after the payment was sent (one block).
 - Prepaid credit, live (Dec 19 2026): a 60000 zat deposit to the Overpay provider (tx `ee31f7f04573851856c258ea8b82c2e4268448da2b04cfdee53053e49900f790`, mined at 4,761,856) was credited 33 s after `deposit` was called. The next two jobs answered in 3.1 s and 2.1 s with no payment of their own, and the credit went from 60000 to 30000 zats. The provider's dashboard lists the deposit; the owner's watch-only dashboard lists it with every other payment the agent made.
 
 ## 7. Project Limitations
