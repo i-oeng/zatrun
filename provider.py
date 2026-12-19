@@ -124,7 +124,7 @@ def run_overpay(model, prompt):
 def run_model(model, prompt):
     if OVERPAY_TOKEN:
         return run_overpay(model, prompt)
-    body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
+    body = json.dumps({"model": model, "prompt": prompt, "stream": False, "think": False}).encode()  # thinking costs minutes on a shared GPU
     req = urllib.request.Request(f"{OLLAMA}/api/generate", body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)["response"]
