@@ -1,2 +1,6 @@
-[{"name": "xixi", "url": "http://100.66.162.70:8402"},
- {"name": "overpay", "url": "http://100.66.162.70:8403"}]
+[{"name": "xixi", "url": "http://100.66.162.70:8402",
+  "payTo": "utest1p84uplmjcmhlcysj9lw3cnfcwxedh4vntac0yj9h90ckavh5uzund56g3tm62qxwxjq60kyarprdrty5p7p3z2eda0pwqt2trcmf045v"},
+ {"name": "overpay", "url": "http://100.66.162.70:8403",
+  "payTo": "utest1wmqd6w0ypxn6paqme4yr4y2xcjdfpjt9g2wxd92g2nlxuc7wj69mqn93m820zs0q0ssfcr3sugtacntl6ssnlkk79v8c0l4l4a06ht37y37vglgpec2gvvsdmgj4jm0czvmsqe2eknj4svt59m9qgvxqfmumhdsqgv46g5tlusd5ze7lzdgvsadqfqtxf20776kdaz5hjcgzctzcs66"},
+ {"name": "overpay-2", "url": "http://100.66.162.70:8404",
+  "payTo": "utest18nccdmauwx2mk5sqfjqx3an82kwqu8mxe2mpcd6za247dk3q0eqjc3qpewcya4u8dy5zrfxmgghj82kfqt0lr3a0tvzdf4zzphqfmrzeukv80xnsy89huak8ewm0j4zpg29ltnndgytcu6279m4w2mh4l0alpw0tay2hg97kk53z0d2z0jhxgxm62pmcj02l99f9tpmeexx6cyd7wnv"}]

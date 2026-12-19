@@ -5,7 +5,10 @@ POST /jobs/<id>/result {"txid"}      runs the job once the payment is verified
 GET  /info                           name, models, price, address (for the registry)
 POST /credit {"account", "txid"}     prepaid credit: credits a deposit paid with memo "credit-<account>"
 POST /jobs {..., "account"}          with enough credit the job runs at once (200), no block wait
+Each challenge also carries the payment as a zcash: link (ZIP-321), so a person can pay from any wallet.
+Each sale is logged next to what the model cost (Overpay credits), for the dashboard.
 """
+import base64
 import hashlib
 import json
 import os
@@ -36,6 +39,8 @@ OVERPAY_LISTING = "7d695e95-6c9c-5a26-a685-57fec7f8bfad"  # Overpay's "AI Infere
 # prepaid balances are customers' money, so kept on disk; next to the wallet, so two providers never share one file
 CREDITS = os.environ.get("CREDITS") or (WALLET.rstrip("/") + ".credits.json" if WALLET else "credits.json")
 ACCOUNT = re.compile(r"[0-9a-f]{32}")  # the agent's secret account key; only its hash is stored
+# one JSON line per job sold: price paid next to the model's cost; no log without a wallet (dev and tests)
+JOBS = os.environ.get("JOBS") or (WALLET.rstrip("/") + ".jobs.jsonl" if WALLET else "")
 
 jobs = {}  # shortcut: in memory, lost on restart; move to sqlite if jobs must survive restarts
 lock = threading.Lock()
@@ -103,7 +108,8 @@ def run_overpay(model, prompt):
     if r.get("payment", {}).get("status") == "failed":
         raise RuntimeError(f"overpay payment failed: {r['payment'].get('code')}")
     order = r["data"]
-    for _ in range(280):  # about the same 300 s budget as the Ollama call
+    deadline = time.time() + 280  # about the same 300 s budget as the Ollama call
+    while time.time() < deadline:
         status = order["fulfillment_status"]
         if status == "delivered":
             content = order.get("delivered_content")
@@ -113,28 +119,49 @@ def run_overpay(model, prompt):
             out = json.loads(content)
             if out.get("error"):
                 raise RuntimeError(f"overpay model error: {out.get('reason_code')}")
-            return out["description"]
+            # the delivery carries its own receipt: what Overpay charged for this answer, in cents
+            return out["description"], {"overpay_order": order["id"], "overpay_cents": out.get("charged_cents")}
         if status in ("failed", "cancelled", "rejected"):
             raise RuntimeError(f"overpay order {status}: {order.get('fulfillment_error')}")
-        time.sleep(1)
+        time.sleep(0.2)  # answers take about 2 s; a finer poll returns them sooner
         order = overpay(f"/orders/{order['id']}")["data"]
     raise TimeoutError("overpay order not delivered in time")
 
 
 def run_model(model, prompt):
+    """The model's answer and what it cost us: Overpay's order and charge in cents ({} for our own GPU)."""
     if OVERPAY_TOKEN:
         return run_overpay(model, prompt)
     body = json.dumps({"model": model, "prompt": prompt, "stream": False, "think": False}).encode()  # thinking costs minutes on a shared GPU
     req = urllib.request.Request(f"{OLLAMA}/api/generate", body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as r:
-        return json.load(r)["response"]
+        return json.load(r)["response"], {}
+
+
+def work(job_id, job, via):
+    """Run the job's model and log the sale: what the customer paid next to what the model cost us."""
+    t = time.time()
+    output, cost = run_model(job["model"], job["input"])
+    if JOBS:
+        line = {"job": job_id, "time": int(t), "model": job["model"], "paid_zats": job["price"], "via": via,
+                "seconds": round(time.time() - t, 2), **cost}
+        with lock, open(JOBS, "a") as f:
+            f.write(json.dumps(line) + "\n")
+    return output
+
+
+def zip321(address, zats, memo):
+    """The payment as a zcash: link (ZIP-321): address, amount in ZEC, memo in unpadded base64url."""
+    amount = f"{zats // 10**8}.{zats % 10**8:08d}".rstrip("0").rstrip(".")
+    return f"zcash:{address}?amount={amount}&memo={base64.urlsafe_b64encode(memo.encode()).decode().rstrip('=')}"
 
 
 def challenge(job_id):
     return {"x402Version": 2, "job_id": job_id, "accepts": [{
         "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
         "amount": str(jobs[job_id]["price"]), "payTo": PAY_TO,
-        "maxTimeoutSeconds": JOB_TTL, "extra": {"memo": job_id}}]}
+        "maxTimeoutSeconds": JOB_TTL,
+        "extra": {"memo": job_id, "zip321": zip321(PAY_TO, jobs[job_id]["price"], job_id)}}]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -179,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
                         save_credits()
                 if funded:
                     try:
-                        output = run_model(req["model"], req["input"])
+                        output = work(job_id, jobs[job_id], "credit")
                     except Exception as e:
                         with lock:
                             credits["balances"][a] += PRICE_ZATS
@@ -226,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(402, challenge(job_id))
             job["used"] = True
         try:
-            output = run_model(job["model"], job["input"])
+            output = work(job_id, job, "payment")
         except Exception as e:
             job["used"] = False  # paid but not delivered: let the agent retry with the same txid
             return self.reply(502, {"error": f"model failed: {e}"})

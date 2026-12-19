@@ -2,10 +2,13 @@
   "mcpServers": {
     "zatrun": {
       "command": "python",
-      "args": ["market.py"],
+      "args": [
+        "market.py"
+      ],
       "env": {
         "DEVTOOL": "ssh xixi /home/xixi/zbuild/zcash-devtool/target/release/zcash-devtool",
-        "AGENT_WALLET": "/home/xixi/zbuild/wallets/agent"
+        "AGENT_WALLET": "/home/xixi/zbuild/wallets/agent",
+        "AUTO_TOPUP_ZATS": "60000"
       }
     }
   }

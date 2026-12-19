@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -31,7 +33,7 @@ class ProviderTest(unittest.TestCase):
         def fake_model(model, prompt):
             if cls.fail_model:
                 raise RuntimeError("gpu busy")
-            return f"{model}: {prompt[::-1]}"
+            return f"{model}: {prompt[::-1]}", {"overpay_order": "o1", "overpay_cents": 0.0019}
 
         provider.run_model = fake_model
         provider.FAKE_PAY = True
@@ -55,9 +57,24 @@ class ProviderTest(unittest.TestCase):
     def test_pay_then_deliver_once(self):
         job = self.new_job()
         self.assertEqual(call(self.base, f"/jobs/{job}/result", {"txid": "nope"})[0], 402)
-        code, res = call(self.base, f"/jobs/{job}/result", {"txid": "fake1"})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(provider, "JOBS", os.path.join(d, "jobs.jsonl")):
+            code, res = call(self.base, f"/jobs/{job}/result", {"txid": "fake1"})
+            with open(provider.JOBS) as f:  # the sale is logged with what the model cost
+                sale = json.loads(f.read())
         self.assertEqual((code, res["output"]), (200, "qwen3:8b: cba"))
         self.assertEqual(call(self.base, f"/jobs/{job}/result", {"txid": "fake1"})[0], 409)
+        self.assertEqual((sale["job"], sale["via"], sale["paid_zats"], sale["overpay_order"], sale["overpay_cents"]),
+                         (job, "payment", provider.PRICE_ZATS, "o1", 0.0019))
+
+    def test_zip321_link(self):
+        uri = provider.zip321("utest1abc", 10000, "job-12ab")
+        self.assertEqual(uri, "zcash:utest1abc?amount=0.0001&memo=am9iLTEyYWI")
+        memo = urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query)["memo"][0]
+        self.assertEqual(base64.urlsafe_b64decode(memo + "=" * (-len(memo) % 4)), b"job-12ab")
+        self.assertIn("amount=1.5&", provider.zip321("utest1abc", 150_000_000, "m"))
+        job = self.new_job()
+        self.assertTrue(provider.challenge(job)["accepts"][0]["extra"]["zip321"].endswith(
+            "memo=" + base64.urlsafe_b64encode(job.encode()).decode().rstrip("=")))
 
     def test_model_failure_allows_retry(self):
         job = self.new_job()
@@ -145,6 +162,20 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("pending", out)
         self.assertTrue(out.endswith("received 0.00060000 ZEC, paid out 0.00007000 ZEC"))
 
+    def test_sales(self):
+        import dashboard
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "jobs.jsonl")
+            with open(path, "w") as f:
+                for via, cost in [("payment", {"overpay_order": "o1", "overpay_cents": 0.0019}),
+                                  ("credit", {"overpay_order": "o2", "overpay_cents": 0.0021}), ("payment", {})]:
+                    f.write(json.dumps({"job": "job-1", "time": 0, "model": "m", "paid_zats": 15000, "via": via,
+                                        "seconds": 2.1, **cost}) + "\n")
+            out = dashboard.sales(path)
+        self.assertEqual(len(out), 5)
+        self.assertEqual(out[-1], "3 jobs sold for 0.00045000 TAZ (testnet ZEC); Overpay charged $0.000040 "
+                                  "in real credits for them")
+
 
 class OverpayTest(unittest.TestCase):
     """run_overpay against canned Overpay API answers (shapes from overpay.com/api/v1/docs)."""
@@ -163,8 +194,8 @@ class OverpayTest(unittest.TestCase):
         out, calls = self.run_with(
             {"data": {"id": "o1", "fulfillment_status": "processing"}, "payment": {"status": "fully_paid"}},
             {"data": {"id": "o1", "fulfillment_status": "delivered",
-                      "delivered_content": json.dumps({"error": False, "description": "hello"})}})
-        self.assertEqual(out, "hello")
+                      "delivered_content": json.dumps({"error": False, "description": "hello", "charged_cents": 0.0019})}})
+        self.assertEqual(out, ("hello", {"overpay_order": "o1", "overpay_cents": 0.0019}))
         self.assertEqual(json.loads(calls[0][1]["buyer_note"]), {"model": "deepseek/deepseek-chat", "prompt": "salem"})
         self.assertEqual(calls[1], ("/orders/o1", None))
 

@@ -3,7 +3,10 @@
 Provider:  WALLET=<provider wallet> DEVTOOL=<zcash-devtool> python3 dashboard.py   jobs and deposits paid to it
 Owner:     WALLET=<watch-only wallet from the agent's UFVK> ... python3 dashboard.py   everything the agent paid
 Each wallet decrypts only its own payments, so each side sees only its own data.
+A provider also sees its sales: what each job earned (testnet ZEC) next to what Overpay charged for it (real credits).
 """
+import json
+import os
 import sqlite3
 import sys
 
@@ -37,6 +40,18 @@ def report(db):
     return lines
 
 
+def sales(path):
+    jobs = [json.loads(line) for line in open(path)]
+    lines = [f"{'job':<21}  {'via':<7}  {'zats':>6}  {'overpay $':>10}  {'secs':>5}  model"]
+    for j in jobs:
+        cost = "" if j.get("overpay_cents") is None else f"{j['overpay_cents'] / 100:.6f}"
+        lines.append(f"{j['job']:<21}  {j['via']:<7}  {j['paid_zats']:>6}  {cost:>10}  {j['seconds']:>5}  {j['model']}")
+    earned, cents = sum(j["paid_zats"] for j in jobs), sum(j.get("overpay_cents") or 0 for j in jobs)
+    lines.append(f"{len(jobs)} jobs sold for {zec(earned)} TAZ (testnet ZEC); Overpay charged ${cents / 100:.6f} "
+                 "in real credits for them")
+    return lines
+
+
 if __name__ == "__main__":
     if not provider.WALLET:
         sys.exit("set WALLET (zcash-devtool wallet dir) and DEVTOOL")
@@ -44,3 +59,5 @@ if __name__ == "__main__":
     provider.devtool("enhance")  # memos come with the full transactions
     db = sqlite3.connect(f"file:{provider.WALLET}/data.sqlite?mode=ro", uri=True)
     print("\n".join(report(db)))
+    if provider.JOBS and os.path.exists(provider.JOBS):  # only a provider wallet has a sales log
+        print("\n" + "\n".join(sales(provider.JOBS)))

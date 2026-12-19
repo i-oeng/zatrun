@@ -1,6 +1,9 @@
 """Market MCP tools for the buying agent: find a provider, open a job, pay it in shielded ZEC, collect the result.
 
 The registry is a JSON list of {"name", "url"}; prices and models come live from each provider's /info.
+An entry may also pin the address the provider must be paid at: "payTo" (works on testnet), or "zcashme", a
+zcash.me username whose verified address is looked up before each payment (mainnet addresses only). If the
+provider's live address differs, the agent refuses to pay.
 The agent wallet is a zcash-devtool wallet; DEVTOOL may run it on another machine, e.g. "ssh xixi /path/zcash-devtool".
 """
 import json
@@ -10,23 +13,33 @@ import secrets
 import shlex
 import subprocess
 import threading
+import sys
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+import urllib.parse
 import urllib.request
 
 from mcp.server.fastmcp import FastMCP
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.environ.get("REGISTRY", os.path.join(HERE, "registry.json"))
-POLL = 15  # seconds between result checks while the payment confirms (~75 s per block)
+POLL = 5  # seconds between result checks while the payment confirms (~75 s per block); each check takes ~6 s
 DEVTOOL = shlex.split(os.environ.get("DEVTOOL", "zcash-devtool"))
 WALLET = os.environ.get("AGENT_WALLET", "")  # agent wallet dir on the DEVTOOL machine
 IDENTITY = os.environ.get("AGENT_IDENTITY", WALLET + ".age")  # age key that unlocks the wallet's seed
 MAX_PAY = int(os.environ.get("MAX_PAY_ZATS", "100000"))  # per-payment cap: 0.001 ZEC
 LEDGER = os.environ.get("LEDGER", os.path.join(HERE, "payments.json"))  # job_id -> payment: no double pay, audit log
 ACCOUNTS = os.environ.get("ACCOUNTS", os.path.join(HERE, "accounts.json"))  # provider -> prepaid credit key (a secret)
+# keep prepaid credit topped up in the background so jobs never wait for a block; 0 = off
+AUTO_TOPUP = int(os.environ.get("AUTO_TOPUP_ZATS", "0"))
+ZCASHME = "https://zcash.me/api/lookup/"  # public, no key; answers {"address", "address_verified", ...}
 SAFE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # values passed to the wallet command (it may go through ssh)
 pay_lock = threading.Lock()
+topping = set()  # providers with a top-up deposit in flight
+INFO_TTL = 30  # seconds a provider's /info (price, models) is reused when picking providers
+info_cache = {}  # url: (time fetched, info)
+topping_lock = threading.Lock()  # not pay_lock: a job must not wait while a top-up payment is being sent
 
 mcp = FastMCP("zatrun")
 
@@ -48,11 +61,40 @@ def providers():
         return json.load(f)
 
 
-def url_of(name):
+def entry_of(name):
     for p in providers():
         if p["name"] == name:
-            return p["url"].rstrip("/")
+            return p
     raise ValueError(f"unknown provider {name!r}; call list_providers")
+
+
+def url_of(name):
+    return entry_of(name)["url"].rstrip("/")
+
+
+def zcashme(username):
+    """The address a zcash.me profile publishes, only if its owner has verified it."""
+    status, body = call(ZCASHME + urllib.parse.quote(username, safe=""), timeout=5)
+    if status != 200 or not body.get("address_verified"):
+        raise ValueError(f"zcash.me has no verified address for {username!r}: not paying")
+    return body["address"]
+
+
+def top_up(provider):
+    """Start a background deposit when credit runs low, so the next jobs still start at once."""
+    with topping_lock:
+        if not AUTO_TOPUP or provider in topping:
+            return
+        topping.add(provider)
+
+    def run():
+        try:
+            deposit(provider, AUTO_TOPUP)
+        except Exception as e:  # the agent can still pay per job; the next low balance tries again
+            print(f"top-up at {provider} failed: {e}", file=sys.stderr, flush=True)
+        finally:
+            topping.discard(provider)
+    threading.Thread(target=run, daemon=True).start()
 
 
 def zec(zats):
@@ -73,15 +115,27 @@ def devtool(*args):
     return r.stdout
 
 
+def provider_info(url):
+    hit = info_cache.get(url)
+    if hit and time.time() - hit[0] < INFO_TTL:
+        return hit[1]
+    try:
+        got = call(url.rstrip("/") + "/info", timeout=5)[1]
+    except (OSError, ValueError):
+        return None  # offline or broken provider: left out, and asked again next time
+    info_cache[url] = (time.time(), got)
+    return got
+
+
 @mcp.tool()
 def list_providers(model: str = "") -> list[dict]:
     """List online compute providers, cheapest first. Pass a model name to keep only providers that serve it."""
-    out = []
-    for p in providers():
-        try:
-            info = call(p["url"].rstrip("/") + "/info", timeout=5)[1]
-        except (OSError, ValueError):
-            continue  # offline or broken provider: leave it out
+    out, reg = [], providers()
+    with ThreadPoolExecutor(8) as pool:  # ask all providers at once: one slow provider costs 5 s, not 5 s each
+        infos = list(pool.map(provider_info, [p["url"] for p in reg]))
+    for p, info in zip(reg, infos):
+        if info is None:
+            continue
         if model and model not in info["models"]:
             continue
         out.append({"name": p["name"], "models": info["models"], "price_zats": info["price_zats"],
@@ -90,23 +144,40 @@ def list_providers(model: str = "") -> list[dict]:
 
 
 @mcp.tool()
-def request_job(provider: str, model: str, input: str) -> dict:
-    """Open a job. With prepaid credit at this provider (see deposit) the job runs at once and the output is returned.
-    Otherwise returns the payment request: call pay with job_id and amount_zats, then fetch_result."""
-    key = accounts().get(provider)
+def request_job(provider: str, model: str, input: str, max_price_zats: int = 0) -> dict:
+    """Open a job. provider "" picks for you: the cheapest online provider serving the model, preferring those where
+    we hold prepaid credit. max_price_zats caps the price per job (0: no cap); dearer providers are refused.
+    With prepaid credit at the provider (see deposit) the job runs at once and the output is returned.
+    Otherwise returns the payment request: call pay with job_id and amount_zats, then fetch_result.
+    pay_link is the same request as a zcash: link (ZIP-321) that a person can pay from any Zcash wallet."""
+    held = accounts()
+    if not provider or max_price_zats:
+        fits = [p for p in list_providers(model) if provider in ("", p["name"])
+                and (not max_price_zats or p["price_zats"] <= max_price_zats)]
+        if not fits:
+            raise ValueError(f"no online provider{' ' + provider if provider else ''} serves {model}"
+                             + (f" for {max_price_zats} zats or less" if max_price_zats else ""))
+        provider = min(fits, key=lambda p: (p["name"] not in held, p["price_zats"]))["name"]
+    key = held.get(provider)
     req = {"model": model, "input": input, **({"account": key} if key else {})}
     status, body = call(url_of(provider) + "/jobs", req, timeout=330)  # with credit the model runs now (300 s max)
     if status == 200:
+        if body["balance_zats"] < AUTO_TOPUP // 2:
+            top_up(provider)
         return {"provider": provider, "job_id": body["job_id"], "output": body["output"],
                 "paid_from_credit": True, "credit_left_zats": body["balance_zats"]}
     if status != 402:
         raise ValueError(f"provider answered {status}: {body.get('error', body)}")
     offer = body["accepts"][0]
     amount = int(offer["amount"])
+    if max_price_zats and amount > max_price_zats:
+        raise ValueError(f"{provider} asks {amount} zats, over the {max_price_zats} cap")
     job = {"provider": provider, "job_id": body["job_id"], "payTo": offer["payTo"], "amount_zats": amount,
-           "amount_zec": zec(amount), "memo": offer["extra"]["memo"], "expires_in": offer["maxTimeoutSeconds"]}
+           "amount_zec": zec(amount), "memo": offer["extra"]["memo"], "expires_in": offer["maxTimeoutSeconds"],
+           "pay_link": offer["extra"].get("zip321")}
     if key:
         job["credit"] = "too low for this job: pay it, or deposit more first"
+        top_up(provider)
     return job
 
 
@@ -130,9 +201,14 @@ def send(provider, entry, memo, amount_zats):
             raise ValueError("job_id must be 1 to 64 letters, digits, - or _")
         if not 0 < amount_zats <= MAX_PAY:
             raise ValueError(f"amount_zats must be 1 to {MAX_PAY} (per-payment cap)")
-        pay_to = call(url_of(provider) + "/info", timeout=5)[1]["payTo"]  # only a registered provider's own address
+        reg = entry_of(provider)  # only a registered provider's own address
+        pay_to = call(reg["url"].rstrip("/") + "/info", timeout=5)[1]["payTo"]
         if not re.fullmatch(r"utest1[0-9a-z]{20,}", pay_to):
             raise ValueError(f"provider {provider} reports no valid testnet address")
+        expected = zcashme(reg["zcashme"]) if reg.get("zcashme") else reg.get("payTo")
+        if expected and pay_to != expected:  # a hijacked or misconfigured server: never pay a new address silently
+            raise ValueError(f"provider {provider} asks to be paid at {pay_to[:16]}..., not at its pinned address "
+                             f"{expected[:16]}...: not paying")
         devtool("sync")
         out = devtool("send", "-i", IDENTITY, "--address", pay_to, "--value", str(amount_zats), "--memo", memo)
         txids = re.findall(r"\b[0-9a-f]{64}\b", out)
