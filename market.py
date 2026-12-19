@@ -144,9 +144,9 @@ def list_providers(model: str = "") -> list[dict]:
 
 
 @mcp.tool()
-def request_job(provider: str, model: str, input: str, max_price_zats: int = 0) -> dict:
-    """Open a job. provider "" picks for you: the cheapest online provider serving the model, preferring those where
-    we hold prepaid credit. max_price_zats caps the price per job (0: no cap); dearer providers are refused.
+def request_job(model: str, input: str, provider: str = "", max_price_zats: int = 0) -> dict:
+    """Run a job. No need to call list_providers first: leave provider empty to get the cheapest online provider
+    serving the model, preferring those where we hold prepaid credit. max_price_zats caps the price (0: no cap).
     With prepaid credit at the provider (see deposit) the job runs at once and the output is returned.
     Otherwise returns the payment request: call pay with job_id and amount_zats, then fetch_result.
     pay_link is the same request as a zcash: link (ZIP-321) that a person can pay from any Zcash wallet."""
@@ -164,8 +164,8 @@ def request_job(provider: str, model: str, input: str, max_price_zats: int = 0) 
     if status == 200:
         if body["balance_zats"] < AUTO_TOPUP // 2:
             top_up(provider)
-        return {"provider": provider, "job_id": body["job_id"], "output": body["output"],
-                "paid_from_credit": True, "credit_left_zats": body["balance_zats"]}
+        return {"provider": provider, "job_id": body["job_id"], "output": body["output"], "paid_from_credit": True,
+                "price_zats": body.get("price_zats"), "credit_left_zats": body["balance_zats"]}
     if status != 402:
         raise ValueError(f"provider answered {status}: {body.get('error', body)}")
     offer = body["accepts"][0]
@@ -175,9 +175,11 @@ def request_job(provider: str, model: str, input: str, max_price_zats: int = 0) 
     job = {"provider": provider, "job_id": body["job_id"], "payTo": offer["payTo"], "amount_zats": amount,
            "amount_zec": zec(amount), "memo": offer["extra"]["memo"], "expires_in": offer["maxTimeoutSeconds"],
            "pay_link": offer["extra"].get("zip321")}
-    if key:
+    if AUTO_TOPUP and WALLET:
+        top_up(provider)  # opens the account too, so the next jobs here skip the block wait
+        job["credit"] = "top-up on its way: pay this job now, or ask again in about 75 s to run it from credit"
+    elif key:
         job["credit"] = "too low for this job: pay it, or deposit more first"
-        top_up(provider)
     return job
 
 

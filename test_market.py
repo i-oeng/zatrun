@@ -40,14 +40,15 @@ class MarketTest(unittest.TestCase):
         found = market.list_providers()
         self.assertEqual([p["name"] for p in found], ["live"])
         self.assertEqual(found[0]["price_zec"], market.zec(provider.PRICE_ZATS))
+        self.assertEqual(found[0]["payTo"], provider.PAY_TO)
         self.assertEqual(market.list_providers("qwen3:8b")[0]["name"], "live")
         self.assertEqual(market.list_providers("gpt-9"), [])
         with mock.patch.object(market, "call", side_effect=OSError):  # answers are reused for INFO_TTL seconds
             self.assertEqual(market.list_providers("qwen3:8b")[0]["name"], "live")
 
     def test_job_flow(self):
-        job = market.request_job("live", "qwen3:8b", "abc")
-        self.assertEqual(job["memo"], job["job_id"])
+        job = market.request_job("qwen3:8b", "abc", "live")
+        self.assertEqual((job["memo"], job["payTo"]), (job["job_id"], provider.PAY_TO))
         self.assertTrue(job["pay_link"].startswith(f"zcash:{provider.PAY_TO}?amount=0.0001&memo="))
         self.assertEqual(job["amount_zats"], provider.PRICE_ZATS)
         with self.assertRaisesRegex(ValueError, "not confirmed"):
@@ -58,9 +59,9 @@ class MarketTest(unittest.TestCase):
 
     def test_errors(self):
         with self.assertRaisesRegex(ValueError, "unknown provider"):
-            market.request_job("nobody", "qwen3:8b", "x")
+            market.request_job("qwen3:8b", "x", "nobody")
         with self.assertRaisesRegex(ValueError, "400"):
-            market.request_job("live", "gpt-9", "x")
+            market.request_job("gpt-9", "x", "live")
 
     def test_pay(self):
         calls = []
@@ -97,18 +98,18 @@ class MarketTest(unittest.TestCase):
             key = market.accounts()["live"]
             self.assertEqual(sent[-1][-2:], ("--memo", "credit-" + key))
             self.assertEqual(market.deposit("live", 50000, txid="fake-dep")["credit_zats"], 10**6)  # resume by txid
-            job = market.request_job("live", "qwen3:8b", "abc")
+            job = market.request_job("qwen3:8b", "abc", "live")
             self.assertEqual((job["output"], job["paid_from_credit"]), ("qwen3:8b: cba", True))
-            self.assertEqual(job["credit_left_zats"], 10**6 - provider.PRICE_ZATS)
+            self.assertEqual((job["price_zats"], job["credit_left_zats"]), (provider.PRICE_ZATS, 10**6 - provider.PRICE_ZATS))
             with self.assertRaisesRegex(ValueError, "unknown provider"):
                 market.deposit("nobody", 1000)
 
     def test_pick_provider_under_budget(self):
-        self.assertEqual(market.request_job("", "qwen3:8b", "abc")["provider"], "live")  # the dead one is skipped
+        self.assertEqual(market.request_job("qwen3:8b", "abc")["provider"], "live")  # the dead one is skipped
         with self.assertRaisesRegex(ValueError, "no online provider serves qwen3:8b for 9999 zats or less"):
-            market.request_job("", "qwen3:8b", "abc", max_price_zats=provider.PRICE_ZATS - 1)
+            market.request_job("qwen3:8b", "abc", max_price_zats=provider.PRICE_ZATS - 1)
         with self.assertRaisesRegex(ValueError, "no online provider live serves"):
-            market.request_job("live", "qwen3:8b", "abc", max_price_zats=provider.PRICE_ZATS - 1)
+            market.request_job("qwen3:8b", "abc", "live", max_price_zats=provider.PRICE_ZATS - 1)
         offers = [{"name": "cheap", "price_zats": 5000}, {"name": "held", "price_zats": 12000},
                   {"name": "dear", "price_zats": 30000}]
         picked = []
@@ -117,7 +118,7 @@ class MarketTest(unittest.TestCase):
                 mock.patch.object(market, "url_of", lambda name: picked.append(name) or "http://127.0.0.1:1"):
             for cap in (0, 20000, 10000):
                 with self.assertRaises(OSError):  # stops at the (unreachable) provider it picked
-                    market.request_job("", "m", "x", max_price_zats=cap)
+                    market.request_job("m", "x", max_price_zats=cap)
         self.assertEqual(picked, ["held", "held", "cheap"])  # credit first (no block wait), then price, within the cap
 
     def test_pinned_address(self):
@@ -163,6 +164,11 @@ class MarketTest(unittest.TestCase):
         with mock.patch.object(market, "deposit", lambda p, z: started.append((p, z))):
             market.top_up("live")  # off by default
         self.assertEqual(len(started), 1)
+        with mock.patch.object(market, "AUTO_TOPUP", 50000), mock.patch.object(market, "WALLET", "agent"), \
+                mock.patch.object(market, "top_up", started.append):
+            job = market.request_job("qwen3:8b", "abc", "live")  # no account here yet: a 402 opens one
+        self.assertEqual(started[-1], "live")
+        self.assertIn("top-up on its way", job["credit"])
 
     def test_zec_is_exact(self):
         self.assertEqual(market.zec(10000), "0.00010000")

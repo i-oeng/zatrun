@@ -18,11 +18,11 @@ Category: I. Payments, Finance & Commerce. Challenge: Overpay, Open for Business
 **How it works.**
 
 1. A provider runs `provider.py`: a small HTTP server in front of Ollama on its own GPU, or in front of Overpay's inference API, with its own Zcash wallet.
-2. The agent (Claude, through the MCP tools in `market.py`) calls `list_providers` and gets every registered provider's models, price and address live. Or it lets `request_job` choose: the cheapest online provider for the model, under an optional price cap (`max_price_zats`), preferring providers where it already holds credit.
+2. The agent (Claude, through the MCP tools in `market.py`) calls `list_providers` and gets every registered provider's models, price and address live. Or it skips that call and lets `request_job` choose (provider left empty): the cheapest online provider for the model, under an optional price cap (`max_price_zats`), preferring providers where it already holds credit.
 3. `request_job` opens a job. The provider answers **HTTP 402 Payment Required** with an x402 style challenge: amount in zatoshis, its address, and a memo equal to the job id. The challenge also carries the same request as a `zcash:` payment link (ZIP-321), so a person can pay the job from their own wallet (Zingo PC opens these links) and give the txid to `fetch_result`.
 4. `pay` checks that the address the provider asks for is the one pinned for it in the registry, then sends the amount in a shielded transaction with the job id as the encrypted memo.
 5. `fetch_result` hands the provider the txid. The provider checks **its own wallet**: an output of that transaction paid to it, with memo = job id, value at or above the price, mined. Then it runs the model once and returns the output.
-6. **Prepaid credit (skips the block wait).** `deposit` sends one shielded payment with memo `credit-<account key>`, where the agent makes a random key for each provider. Once it confirms, the provider credits it, and every later `request_job` carries the key and runs at once, with no payment or wait per job. With `AUTO_TOPUP_ZATS` set, the agent tops the credit up in the background when it falls below half that amount, so jobs never wait for a block.
+6. **Prepaid credit (skips the block wait).** `deposit` sends one shielded payment with memo `credit-<account key>`, where the agent makes a random key for each provider. Once it confirms, the provider credits it, and every later `request_job` carries the key and runs at once, with no payment or wait per job. With `AUTO_TOPUP_ZATS` set, the agent tops the credit up in the background when it falls below half that amount, and opens an account the first time a provider asks it to pay, so jobs after the first never wait for a block.
 7. **Sales next to costs.** The provider logs every job it sells with what the model cost it. Its dashboard shows the testnet ZEC it earned next to the real Overpay credits it spent, read from each answer's own receipt.
 
 ```
@@ -116,10 +116,13 @@ Each job places one Overpay order paid from credits (at most 25 cents held, the 
 
 Tools: `list_providers`, `request_job`, `pay`, `fetch_result`, `deposit`. Example: "Deposit 50000 zats with xixi, then translate these three paragraphs into Kazakh." Or let it choose: "Translate this into Kazakh with deepseek/deepseek-chat on the cheapest provider, at most 13000 zats." `AUTO_TOPUP_ZATS` in `.mcp.json` (60000 in ours; 0 turns it off) keeps prepaid credit topped up in the background.
 
-**Dashboards** (`dashboard.py`, run where the wallet lives): the provider sees what it earned, from its own wallet; the agent's owner sees everything the agent paid, from a watch-only wallet made from the agent's viewing key (`zcash-devtool wallet -w <dir> init-fvk --fvk <UFVK>`). Each wallet decrypts only its own payments, so each side sees only its own data. Deposit keys are masked. A provider's dashboard also lists its sales: each job, how it was paid, the zats it earned and what Overpay charged for it, with totals kept apart (testnet ZEC earned, real Overpay credits spent).
+What each side is told: the agent gets every provider's models, price (zats and ZEC) and address; for each job either the output, the price drawn from credit and the credit left, or the full payment request (address, amount, memo, `zcash:` link, expiry). A job on credit is one call, since `request_job` can pick the provider itself. If the model fails, the agent gets the reason (for example Overpay's `upstream_unavailable`, so it can switch models) and its credit back, and the provider's log gets the same line with the job id and how long it ran.
+
+**Dashboards** (`dashboard.py`, run where the wallet lives): the provider sees what it earned, from its own wallet; the agent's owner sees everything the agent paid, from a watch-only wallet made from the agent's viewing key (`zcash-devtool wallet -w <dir> init-fvk --fvk <UFVK>`). Each wallet decrypts only its own payments, so each side sees only its own data. Deposit keys are masked. A provider's dashboard also lists its sales: each job, how it was paid, the zats it earned and what Overpay charged for it, with totals kept apart (testnet ZEC earned, real Overpay credits spent). Totals come first, then payments and sales, newest first.
 
 ```bash
 WALLET=<wallet dir> DEVTOOL=<zcash-devtool> python3 dashboard.py
+watch -n 30 'WALLET=<wallet dir> DEVTOOL=<zcash-devtool> python3 dashboard.py'   # keep it on screen
 ```
 
 ## 6. Testing
@@ -130,7 +133,7 @@ Unit tests (no wallet or GPU needed):
 python -m unittest test_provider test_market
 ```
 
-Expected: `Ran 20 tests ... OK`. They cover the 402 flow, delivering each job once, retry after a model failure, the payment verifier against a wallet database (paid, underpaid, wrong memo, unmined, our own change), the pay tool's cap, input checks and no-double-pay ledger, prepaid credit (deposit credited once and only to its key, instant jobs, refund when the model fails, kept on disk as hashes), the dashboard report (masked deposit keys, change left out), the Overpay backend against canned API answers (delivered, payment failed, order failed, model error), the ZIP-321 link (amount and base64url memo decode back), choosing a provider (credit first, then price, within the cap), pinned addresses and the zcash.me check (mismatch and unverified refused), auto top-up (starts once, never waits on a payment in flight), and the sales log and its dashboard totals.
+Expected: `Ran 20 tests ... OK`. They cover the 402 flow, delivering each job once, retry after a model failure, the payment verifier against a wallet database (paid, underpaid, wrong memo, unmined, our own change), the pay tool's cap, input checks and no-double-pay ledger, prepaid credit (deposit credited once and only to its key, instant jobs, refund when the model fails, kept on disk as hashes), the dashboard report (masked deposit keys, change left out), the Overpay backend against canned API answers (delivered, payment failed, order failed, order refused with its reason, model error), the ZIP-321 link (amount and base64url memo decode back), choosing a provider (credit first, then price, within the cap), pinned addresses and the zcash.me check (mismatch and unverified refused), auto top-up (starts once, never waits on a payment in flight), and the sales log and its dashboard totals.
 
 Local run without real money: start the provider with `FAKE_PAY=1` (accepts any txid starting with `fake`) and call `fetch_result` with txid `fake-test`.
 

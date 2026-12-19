@@ -155,12 +155,14 @@ class DashboardTest(unittest.TestCase):
                 (None, b"\x02" * 32, 7000, b"\xf6", 0, None, "me"),  # our own payment out, not mined yet
                 (4740300, b"\x03" * 32, 99999, b"", 1, "me", "me")]  # change: not a payment
         db.executemany("INSERT INTO v_tx_outputs VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-        out = "\n".join(dashboard.report(db))
+        rows = dashboard.payments(db)
+        out = "\n".join(dashboard.report(rows))
         self.assertIn(VerifierTest.TXID, out)  # shown in the order users see
         self.assertIn("credit-aaaa...", out)
         self.assertNotIn("a" * 32, out)  # deposit keys stay secret
-        self.assertIn("pending", out)
-        self.assertTrue(out.endswith("received 0.00060000 ZEC, paid out 0.00007000 ZEC"))
+        self.assertIn("pending", out.splitlines()[2])  # newest first
+        self.assertEqual(dashboard.summary("w", rows, [])[1],
+                         "  3 payments: received 0.00060000 TAZ, paid out 0.00007000 TAZ")
 
     def test_sales(self):
         import dashboard
@@ -171,10 +173,10 @@ class DashboardTest(unittest.TestCase):
                                   ("credit", {"overpay_order": "o2", "overpay_cents": 0.0021}), ("payment", {})]:
                     f.write(json.dumps({"job": "job-1", "time": 0, "model": "m", "paid_zats": 15000, "via": via,
                                         "seconds": 2.1, **cost}) + "\n")
-            out = dashboard.sales(path)
-        self.assertEqual(len(out), 5)
-        self.assertEqual(out[-1], "3 jobs sold for 0.00045000 TAZ (testnet ZEC); Overpay charged $0.000040 "
-                                  "in real credits for them")
+            jobs = dashboard.read_jobs(path)
+        self.assertEqual(len(dashboard.sales(jobs)), 5)
+        self.assertEqual(dashboard.summary("w", [], jobs)[-1], "  3 jobs sold for 0.00045000 TAZ; Overpay charged "
+                                                               "$0.000040 in real credits for them")
 
 
 class OverpayTest(unittest.TestCase):
@@ -208,6 +210,10 @@ class OverpayTest(unittest.TestCase):
         ]:
             with self.assertRaises(RuntimeError):
                 self.run_with(*answers)
+        rejected = {"data": {"id": "o1", "fulfillment_status": "rejected", "fulfillment_error": None,
+                             "rejection": {"reason_code": "upstream_unavailable"}}, "payment": {}}
+        with self.assertRaisesRegex(RuntimeError, "upstream_unavailable"):  # tells the agent to pick another model
+            self.run_with(rejected)
 
 
 if __name__ == "__main__":

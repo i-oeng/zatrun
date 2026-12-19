@@ -122,7 +122,8 @@ def run_overpay(model, prompt):
             # the delivery carries its own receipt: what Overpay charged for this answer, in cents
             return out["description"], {"overpay_order": order["id"], "overpay_cents": out.get("charged_cents")}
         if status in ("failed", "cancelled", "rejected"):
-            raise RuntimeError(f"overpay order {status}: {order.get('fulfillment_error')}")
+            why = order.get("fulfillment_error") or (order.get("rejection") or {}).get("reason_code")
+            raise RuntimeError(f"overpay order {status}: {why}")  # e.g. upstream_unavailable: try another model
         time.sleep(0.2)  # answers take about 2 s; a finer poll returns them sooner
         order = overpay(f"/orders/{order['id']}")["data"]
     raise TimeoutError("overpay order not delivered in time")
@@ -141,7 +142,11 @@ def run_model(model, prompt):
 def work(job_id, job, via):
     """Run the job's model and log the sale: what the customer paid next to what the model cost us."""
     t = time.time()
-    output, cost = run_model(job["model"], job["input"])
+    try:
+        output, cost = run_model(job["model"], job["input"])
+    except Exception as e:  # the customer gets the error too; this line is for the operator's log
+        print(f"{job_id} ({via}, {job['model']}) failed after {time.time() - t:.1f} s: {e}", flush=True)
+        raise
     if JOBS:
         line = {"job": job_id, "time": int(t), "model": job["model"], "paid_zats": job["price"], "via": via,
                 "seconds": round(time.time() - t, 2), **cost}
@@ -212,7 +217,8 @@ class Handler(BaseHTTPRequestHandler):
                             credits["balances"][a] += PRICE_ZATS
                             save_credits()
                         return self.reply(502, {"error": f"model failed: {e}; credit refunded"})
-                    return self.reply(200, {"job_id": job_id, "output": output, "balance_zats": credits["balances"][a]})
+                    return self.reply(200, {"job_id": job_id, "output": output, "price_zats": PRICE_ZATS,
+                                            "balance_zats": credits["balances"][a]})
             return self.reply(402, challenge(job_id))
 
         if self.path == "/credit":
