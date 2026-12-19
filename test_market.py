@@ -77,6 +77,25 @@ class MarketTest(unittest.TestCase):
                 market.pay("nobody", "job-pay3", 10000)
             self.assertEqual(len(calls), 2)
 
+    def test_deposit_then_instant_jobs(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(market, "ACCOUNTS", os.path.join(d, "a.json")), \
+                mock.patch.object(market, "LEDGER", os.path.join(d, "l.json")), \
+                mock.patch.object(provider, "CREDITS", os.path.join(d, "c.json")), \
+                mock.patch.dict(provider.credits, {"balances": {}, "deposits": []}):
+            sent = []
+            wallet = lambda *a: sent.append(a) or ("ab" * 32 if a[0] == "send" else "")
+            with mock.patch.object(market, "devtool", wallet):  # a real txid the fake provider never sees as paid
+                with self.assertRaisesRegex(ValueError, "not confirmed.*again with this txid"):
+                    market.deposit("live", 50000, wait_seconds=0)
+            key = market.accounts()["live"]
+            self.assertEqual(sent[-1][-2:], ("--memo", "credit-" + key))
+            self.assertEqual(market.deposit("live", 50000, txid="fake-dep")["credit_zats"], 10**6)  # resume by txid
+            job = market.request_job("live", "qwen3:8b", "abc")
+            self.assertEqual((job["output"], job["paid_from_credit"]), ("qwen3:8b: cba", True))
+            self.assertEqual(job["credit_left_zats"], 10**6 - provider.PRICE_ZATS)
+            with self.assertRaisesRegex(ValueError, "unknown provider"):
+                market.deposit("nobody", 1000)
+
     def test_zec_is_exact(self):
         self.assertEqual(market.zec(10000), "0.00010000")
         self.assertEqual(market.zec(123456789), "1.23456789")

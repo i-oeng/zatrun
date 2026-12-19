@@ -6,6 +6,7 @@ The agent wallet is a zcash-devtool wallet; DEVTOOL may run it on another machin
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import threading
@@ -23,6 +24,7 @@ WALLET = os.environ.get("AGENT_WALLET", "")  # agent wallet dir on the DEVTOOL m
 IDENTITY = os.environ.get("AGENT_IDENTITY", WALLET + ".age")  # age key that unlocks the wallet's seed
 MAX_PAY = int(os.environ.get("MAX_PAY_ZATS", "100000"))  # per-payment cap: 0.001 ZEC
 LEDGER = os.environ.get("LEDGER", os.path.join(HERE, "payments.json"))  # job_id -> payment: no double pay, audit log
+ACCOUNTS = os.environ.get("ACCOUNTS", os.path.join(HERE, "accounts.json"))  # provider -> prepaid credit key (a secret)
 SAFE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # values passed to the wallet command (it may go through ssh)
 pay_lock = threading.Lock()
 
@@ -57,6 +59,13 @@ def zec(zats):
     return f"{zats // 10**8}.{zats % 10**8:08d}"
 
 
+def accounts():
+    if not os.path.exists(ACCOUNTS):
+        return {}
+    with open(ACCOUNTS) as f:
+        return json.load(f)
+
+
 def devtool(*args):
     r = subprocess.run([*DEVTOOL, "wallet", "-w", WALLET, *args], capture_output=True, text=True, timeout=180)
     if r.returncode:
@@ -82,28 +91,42 @@ def list_providers(model: str = "") -> list[dict]:
 
 @mcp.tool()
 def request_job(provider: str, model: str, input: str) -> dict:
-    """Open a job. Returns the payment request: call pay with job_id and amount_zats, then fetch_result."""
-    status, body = call(url_of(provider) + "/jobs", {"model": model, "input": input})
+    """Open a job. With prepaid credit at this provider (see deposit) the job runs at once and the output is returned.
+    Otherwise returns the payment request: call pay with job_id and amount_zats, then fetch_result."""
+    key = accounts().get(provider)
+    req = {"model": model, "input": input, **({"account": key} if key else {})}
+    status, body = call(url_of(provider) + "/jobs", req, timeout=330)  # with credit the model runs now (300 s max)
+    if status == 200:
+        return {"provider": provider, "job_id": body["job_id"], "output": body["output"],
+                "paid_from_credit": True, "credit_left_zats": body["balance_zats"]}
     if status != 402:
         raise ValueError(f"provider answered {status}: {body.get('error', body)}")
     offer = body["accepts"][0]
     amount = int(offer["amount"])
-    return {"provider": provider, "job_id": body["job_id"], "payTo": offer["payTo"], "amount_zats": amount,
-            "amount_zec": zec(amount), "memo": offer["extra"]["memo"], "expires_in": offer["maxTimeoutSeconds"]}
+    job = {"provider": provider, "job_id": body["job_id"], "payTo": offer["payTo"], "amount_zats": amount,
+           "amount_zec": zec(amount), "memo": offer["extra"]["memo"], "expires_in": offer["maxTimeoutSeconds"]}
+    if key:
+        job["credit"] = "too low for this job: pay it, or deposit more first"
+    return job
 
 
 @mcp.tool()
 def pay(provider: str, job_id: str, amount_zats: int) -> dict:
     """Pay for a job in shielded ZEC: sends amount_zats to the provider's own address with memo = job_id.
     Returns the txid for fetch_result. Paying the same job_id again returns the first payment, it never pays twice."""
+    return send(provider, job_id, job_id, amount_zats)
+
+
+def send(provider, entry, memo, amount_zats):
+    """Shielded payment to a registered provider's own address, logged in the ledger under entry; never sent twice."""
     with pay_lock:
         ledger = {}
         if os.path.exists(LEDGER):
             with open(LEDGER) as f:
                 ledger = json.load(f)
-        if job_id in ledger:
-            return ledger[job_id]
-        if not SAFE.fullmatch(job_id):
+        if entry in ledger:
+            return ledger[entry]
+        if not SAFE.fullmatch(memo):
             raise ValueError("job_id must be 1 to 64 letters, digits, - or _")
         if not 0 < amount_zats <= MAX_PAY:
             raise ValueError(f"amount_zats must be 1 to {MAX_PAY} (per-payment cap)")
@@ -111,15 +134,41 @@ def pay(provider: str, job_id: str, amount_zats: int) -> dict:
         if not re.fullmatch(r"utest1[0-9a-z]{20,}", pay_to):
             raise ValueError(f"provider {provider} reports no valid testnet address")
         devtool("sync")
-        out = devtool("send", "-i", IDENTITY, "--address", pay_to, "--value", str(amount_zats), "--memo", job_id)
+        out = devtool("send", "-i", IDENTITY, "--address", pay_to, "--value", str(amount_zats), "--memo", memo)
         txids = re.findall(r"\b[0-9a-f]{64}\b", out)
         if not txids:
             raise ValueError(f"wallet gave no txid: {out.strip()[-300:]}")
-        ledger[job_id] = {"provider": provider, "payTo": pay_to, "amount_zats": amount_zats,
-                          "txid": txids[-1], "time": int(time.time())}
+        ledger[entry] = {"provider": provider, "payTo": pay_to, "amount_zats": amount_zats,
+                         "txid": txids[-1], "time": int(time.time())}
         with open(LEDGER, "w") as f:
             json.dump(ledger, f, indent=1)
-        return ledger[job_id]
+        return ledger[entry]
+
+
+@mcp.tool()
+def deposit(provider: str, amount_zats: int, txid: str = "", wait_seconds: int = 240) -> dict:
+    """Prepay credit with a provider: one shielded payment that later jobs draw from with no block wait.
+    Waits for it to confirm (about 75 s). If that times out, call again with the returned txid (it is not paid twice)."""
+    with pay_lock:
+        accts = accounts()
+        if provider not in accts:
+            url_of(provider)  # only registered providers get an account
+            accts[provider] = secrets.token_hex(16)
+            with open(ACCOUNTS, "w") as f:
+                json.dump(accts, f, indent=1)
+    key = accts[provider]
+    if not txid:
+        txid = send(provider, "deposit-" + secrets.token_hex(4), "credit-" + key, amount_zats)["txid"]
+    deadline = time.time() + wait_seconds
+    while True:
+        status, body = call(url_of(provider) + "/credit", {"account": key, "txid": txid}, timeout=150)
+        if status == 200:
+            return {"provider": provider, "txid": txid, "credit_zats": body["balance_zats"]}
+        if status != 402:
+            raise ValueError(f"provider answered {status}: {body.get('error', body)}")
+        if time.time() + POLL > deadline:
+            raise ValueError(f"deposit {txid} not confirmed after {wait_seconds}s; call deposit again with this txid")
+        time.sleep(POLL)
 
 
 @mcp.tool()

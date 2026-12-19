@@ -3,7 +3,10 @@
 POST /jobs {"model", "input"}        answers 402 with an x402 style challenge; memo = job id
 POST /jobs/<id>/result {"txid"}      runs the job once the payment is verified
 GET  /info                           name, models, price, address (for the registry)
+POST /credit {"account", "txid"}     prepaid credit: credits a deposit paid with memo "credit-<account>"
+POST /jobs {..., "account"}          with enough credit the job runs at once (200), no block wait
 """
+import hashlib
 import json
 import os
 import re
@@ -26,9 +29,17 @@ MAX_BODY = 100_000
 WALLET = os.environ.get("WALLET", "")  # this provider's zcash-devtool wallet dir; payments are checked there
 DEVTOOL = os.environ.get("DEVTOOL", "zcash-devtool")
 FAKE_PAY = os.environ.get("FAKE_PAY") == "1"  # dev only: accept any txid starting with "fake"
+OVERPAY_TOKEN = os.environ.get("OVERPAY_TOKEN", "")  # set: jobs run on Overpay's inference API instead of Ollama
+OVERPAY = "https://overpay.com/api/v1"
+OVERPAY_LISTING = "7d695e95-6c9c-5a26-a685-57fec7f8bfad"  # Overpay's "AI Inference" listing (overpay.com/docs/services/inference)
+
+# prepaid balances are customers' money, so kept on disk; next to the wallet, so two providers never share one file
+CREDITS = os.environ.get("CREDITS") or (WALLET.rstrip("/") + ".credits.json" if WALLET else "credits.json")
+ACCOUNT = re.compile(r"[0-9a-f]{32}")  # the agent's secret account key; only its hash is stored
 
 jobs = {}  # shortcut: in memory, lost on restart; move to sqlite if jobs must survive restarts
 lock = threading.Lock()
+credits = {"balances": {}, "deposits": []}  # sha256(account) -> zats; txids already credited
 wallet_lock = threading.Lock()  # one devtool run on the wallet at a time
 
 # outputs of this tx received by our account with memo == job id, and the height the tx was mined at
@@ -46,24 +57,73 @@ def devtool(step):
         print(f"wallet {step} failed: {e}", flush=True)
 
 
-def is_paid(job_id, txid, price):
-    """True once txid is mined (1+ confirmation) and pays this wallet >= price with memo == job_id."""
+def received(txid, memo):
+    """Zats this wallet received in txid with this memo, once mined (1+ confirmation); 0 if none or not mined."""
     if FAKE_PAY:
-        return txid.startswith("fake")
+        return 10**6 if txid.startswith("fake") else 0
     if not re.fullmatch(r"[0-9a-f]{64}", txid):
-        return False
+        return 0
     with wallet_lock:
         devtool("sync")
         devtool("enhance")  # sync reads compact blocks, which carry no memos; enhance fetches the full txs
         db = sqlite3.connect(f"file:{WALLET}/data.sqlite?mode=ro", uri=True)
         try:  # the wallet stores txids in internal byte order, the reverse of the hex users see
-            rows = db.execute(PAID, (bytes.fromhex(txid)[::-1], job_id.encode())).fetchall()
+            rows = db.execute(PAID, (bytes.fromhex(txid)[::-1], memo.encode())).fetchall()
         finally:
             db.close()
-    return bool(rows) and all(h is not None for _, h in rows) and sum(v for v, _ in rows) >= price
+    return sum(v for v, _ in rows) if all(h is not None for _, h in rows) else 0
+
+
+def is_paid(job_id, txid, price):
+    got = received(txid, job_id)
+    return got > 0 and got >= price
+
+
+def acct(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def save_credits():  # call with lock held
+    with open(CREDITS + ".tmp", "w") as f:
+        json.dump(credits, f)
+    os.replace(CREDITS + ".tmp", CREDITS)  # atomic: a crash never leaves a half-written file
+
+
+def overpay(path, body=None):
+    req = urllib.request.Request(OVERPAY + path, body and json.dumps(body).encode(),
+                                 {"Authorization": f"Bearer {OVERPAY_TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+
+
+def run_overpay(model, prompt):
+    """Buy one inference on Overpay with merchant credits: the hold is capped at 25 cents, the unused part is refunded."""
+    r = overpay("/orders", {"listing_id": OVERPAY_LISTING, "buyer_note": json.dumps({"model": model, "prompt": prompt}),
+                            "authorization_cents": 25, "pay": "merchant_credits"})
+    if r.get("payment", {}).get("status") == "failed":
+        raise RuntimeError(f"overpay payment failed: {r['payment'].get('code')}")
+    order = r["data"]
+    for _ in range(280):  # about the same 300 s budget as the Ollama call
+        status = order["fulfillment_status"]
+        if status == "delivered":
+            content = order.get("delivered_content")
+            if content is None:  # large outputs are offloaded to a download URL
+                with urllib.request.urlopen(order["delivered_content_url"], timeout=60) as f:
+                    content = f.read().decode()
+            out = json.loads(content)
+            if out.get("error"):
+                raise RuntimeError(f"overpay model error: {out.get('reason_code')}")
+            return out["description"]
+        if status in ("failed", "cancelled", "rejected"):
+            raise RuntimeError(f"overpay order {status}: {order.get('fulfillment_error')}")
+        time.sleep(1)
+        order = overpay(f"/orders/{order['id']}")["data"]
+    raise TimeoutError("overpay order not delivered in time")
 
 
 def run_model(model, prompt):
+    if OVERPAY_TOKEN:
+        return run_overpay(model, prompt)
     body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
     req = urllib.request.Request(f"{OLLAMA}/api/generate", body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as r:
@@ -103,10 +163,48 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/jobs":
             if req.get("model") not in MODELS or not isinstance(req.get("input"), str):
                 return self.reply(400, {"error": f"need model in {MODELS} and input text"})
+            key = req.get("account")
+            if key is not None and not ACCOUNT.fullmatch(str(key)):
+                return self.reply(400, {"error": "account must be 32 hex digits"})
             job_id = "job-" + secrets.token_hex(8)
             jobs[job_id] = {"model": req["model"], "input": req["input"], "price": PRICE_ZATS,
                             "created": time.time(), "used": False}
+            if key is not None:
+                a = acct(key)
+                with lock:  # draw from prepaid credit in one step
+                    funded = credits["balances"].get(a, 0) >= PRICE_ZATS
+                    if funded:
+                        credits["balances"][a] -= PRICE_ZATS
+                        jobs[job_id]["used"] = True
+                        save_credits()
+                if funded:
+                    try:
+                        output = run_model(req["model"], req["input"])
+                    except Exception as e:
+                        with lock:
+                            credits["balances"][a] += PRICE_ZATS
+                            save_credits()
+                        return self.reply(502, {"error": f"model failed: {e}; credit refunded"})
+                    return self.reply(200, {"job_id": job_id, "output": output, "balance_zats": credits["balances"][a]})
             return self.reply(402, challenge(job_id))
+
+        if self.path == "/credit":
+            key, txid = str(req.get("account", "")), str(req.get("txid", ""))
+            if not ACCOUNT.fullmatch(key):
+                return self.reply(400, {"error": "account must be 32 hex digits"})
+            a = acct(key)
+            with lock:
+                if txid in credits["deposits"]:  # a deposit is credited once; asking again shows the balance
+                    return self.reply(200, {"balance_zats": credits["balances"].get(a, 0)})
+            got = received(txid, "credit-" + key)  # slow (wallet sync): outside the lock
+            if not got:
+                return self.reply(402, {"error": "deposit not found or not confirmed yet"})
+            with lock:
+                if txid not in credits["deposits"]:
+                    credits["deposits"].append(txid)
+                    credits["balances"][a] = credits["balances"].get(a, 0) + got
+                    save_credits()
+                return self.reply(200, {"balance_zats": credits["balances"][a]})
 
         parts = self.path.strip("/").split("/")
         if len(parts) != 3 or parts[0] != "jobs" or parts[2] != "result":
@@ -138,7 +236,10 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not FAKE_PAY and not (WALLET and PAY_TO):
         sys.exit("set WALLET (zcash-devtool wallet dir) and PAY_TO (its address), or FAKE_PAY=1 for dev")
+    if os.path.exists(CREDITS):
+        with open(CREDITS) as f:
+            credits.update(json.load(f))
     port = int(os.environ.get("PORT", "8402"))
-    print(f"provider {NAME} on :{port}, models {MODELS}, {PRICE_ZATS} zats/job"
+    print(f"provider {NAME} on :{port}, models {MODELS} via {'Overpay' if OVERPAY_TOKEN else OLLAMA}, {PRICE_ZATS} zats/job"
           + (", FAKE payments" if FAKE_PAY else f", wallet {WALLET}"), flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

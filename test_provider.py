@@ -66,6 +66,25 @@ class ProviderTest(unittest.TestCase):
         type(self).fail_model = False
         self.assertEqual(call(self.base, f"/jobs/{job}/result", {"txid": "fake1"})[0], 200)
 
+    def test_prepaid_credit(self):
+        key, other = "a" * 32, "b" * 32
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(provider, "CREDITS", os.path.join(d, "c.json")), \
+                mock.patch.dict(provider.credits, {"balances": {}, "deposits": []}):
+            self.assertEqual(call(self.base, "/credit", {"account": key, "txid": "nope"})[0], 402)  # not paid
+            self.assertEqual(call(self.base, "/credit", {"account": key, "txid": "fake-d1"}), (200, {"balance_zats": 10**6}))
+            self.assertEqual(call(self.base, "/credit", {"account": key, "txid": "fake-d1"})[1]["balance_zats"], 10**6)  # once
+            self.assertEqual(call(self.base, "/credit", {"account": other, "txid": "fake-d1"})[1]["balance_zats"], 0)
+            code, res = call(self.base, "/jobs", {"model": "qwen3:8b", "input": "abc", "account": key})
+            self.assertEqual((code, res["output"], res["balance_zats"]), (200, "qwen3:8b: cba", 10**6 - provider.PRICE_ZATS))
+            type(self).fail_model = True
+            self.assertEqual(call(self.base, "/jobs", {"model": "qwen3:8b", "input": "x", "account": key})[0], 502)
+            type(self).fail_model = False
+            with open(provider.CREDITS) as f:  # refunded, and saved to disk
+                self.assertEqual(json.load(f)["balances"][provider.acct(key)], 10**6 - provider.PRICE_ZATS)
+            self.assertNotIn(key, json.dumps(provider.credits))  # only the key's hash is stored
+            self.assertEqual(call(self.base, "/jobs", {"model": "qwen3:8b", "input": "x", "account": other})[0], 402)
+            self.assertEqual(call(self.base, "/jobs", {"model": "qwen3:8b", "input": "x", "account": "x; ls"})[0], 400)
+
     def test_bad_requests(self):
         self.assertEqual(call(self.base, "/jobs", {"model": "gpt-9", "input": "x"})[0], 400)
         self.assertEqual(call(self.base, "/jobs/job-nope/result", {"txid": "fake"})[0], 404)
@@ -106,6 +125,58 @@ class VerifierTest(unittest.TestCase):
         self.db.execute("UPDATE v_transactions SET mined_height = NULL")
         self.db.commit()
         self.assertFalse(provider.is_paid("job-1", self.TXID, 10000))  # not mined yet
+
+
+class DashboardTest(unittest.TestCase):
+    def test_report(self):
+        import dashboard
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE v_tx_outputs (tx_mined_height, txid, value, memo, is_change, "
+                   "to_account_uuid, from_account_uuid)")
+        rows = [(4740126, bytes.fromhex(VerifierTest.TXID)[::-1], 10000, b"job-1", 0, "me", None),
+                (4740200, b"\x01" * 32, 50000, b"credit-" + b"a" * 32, 0, "me", None),
+                (None, b"\x02" * 32, 7000, b"\xf6", 0, None, "me"),  # our own payment out, not mined yet
+                (4740300, b"\x03" * 32, 99999, b"", 1, "me", "me")]  # change: not a payment
+        db.executemany("INSERT INTO v_tx_outputs VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        out = "\n".join(dashboard.report(db))
+        self.assertIn(VerifierTest.TXID, out)  # shown in the order users see
+        self.assertIn("credit-aaaa...", out)
+        self.assertNotIn("a" * 32, out)  # deposit keys stay secret
+        self.assertIn("pending", out)
+        self.assertTrue(out.endswith("received 0.00060000 ZEC, paid out 0.00007000 ZEC"))
+
+
+class OverpayTest(unittest.TestCase):
+    """run_overpay against canned Overpay API answers (shapes from overpay.com/api/v1/docs)."""
+
+    def run_with(self, *answers):
+        calls = []
+
+        def fake(path, body=None):
+            calls.append((path, body))
+            return answers[len(calls) - 1]
+
+        with mock.patch.object(provider, "overpay", fake), mock.patch.object(provider.time, "sleep", lambda s: None):
+            return provider.run_overpay("deepseek/deepseek-chat", "salem"), calls
+
+    def test_delivered_after_polling(self):
+        out, calls = self.run_with(
+            {"data": {"id": "o1", "fulfillment_status": "processing"}, "payment": {"status": "fully_paid"}},
+            {"data": {"id": "o1", "fulfillment_status": "delivered",
+                      "delivered_content": json.dumps({"error": False, "description": "hello"})}})
+        self.assertEqual(out, "hello")
+        self.assertEqual(json.loads(calls[0][1]["buyer_note"]), {"model": "deepseek/deepseek-chat", "prompt": "salem"})
+        self.assertEqual(calls[1], ("/orders/o1", None))
+
+    def test_failures_raise(self):  # the handler turns these into 502, so the agent can retry the paid job
+        for answers in [
+            ({"data": {"id": "o1", "fulfillment_status": "pending"}, "payment": {"status": "failed", "code": "no_credits"}},),
+            ({"data": {"id": "o1", "fulfillment_status": "failed", "fulfillment_error": "upstream"}, "payment": {}},),
+            ({"data": {"id": "o1", "fulfillment_status": "delivered",
+                       "delivered_content": json.dumps({"error": True, "reason_code": "bad_model"})}},),
+        ]:
+            with self.assertRaises(RuntimeError):
+                self.run_with(*answers)
 
 
 if __name__ == "__main__":

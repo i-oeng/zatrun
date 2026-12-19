@@ -2,6 +2,8 @@
 
 Pay zats per run: a private compute market where AI agents buy model inference from GPU owners and pay each job in shielded ZEC (Zcash testnet).
 
+Category: I. Payments, Finance & Commerce. Challenge: Overpay, Open for Business. Network: Zcash testnet only. Repo: https://github.com/i-oeng/zatrun
+
 ## 1. Team
 
 - **i-oeng**: agent side and product: provider node, market MCP tools, registry, README, demo.
@@ -15,11 +17,12 @@ Pay zats per run: a private compute market where AI agents buy model inference f
 
 **How it works.**
 
-1. A provider runs `provider.py`: a small HTTP server in front of Ollama, with its own Zcash wallet.
+1. A provider runs `provider.py`: a small HTTP server in front of Ollama on its own GPU, or in front of Overpay's inference API, with its own Zcash wallet.
 2. The agent (Claude, through the MCP tools in `market.py`) calls `list_providers` and gets every registered provider's models, price and address live.
 3. `request_job` opens a job. The provider answers **HTTP 402 Payment Required** with an x402 style challenge: amount in zatoshis, its address, and a memo equal to the job id.
 4. `pay` sends the amount to the provider in a shielded transaction with the job id as the encrypted memo.
 5. `fetch_result` hands the provider the txid. The provider checks **its own wallet**: an output of that transaction paid to it, with memo = job id, value at or above the price, mined. Then it runs the model once and returns the output.
+6. **Prepaid credit (skips the block wait).** `deposit` sends one shielded payment with memo `credit-<account key>`, where the agent makes a random key for each provider. Once it confirms, the provider credits it, and every later `request_job` carries the key and runs at once, with no payment or wait per job.
 
 ```
 agent (Claude + market.py MCP tools)              provider (provider.py + Ollama + own wallet)
@@ -36,6 +39,7 @@ agent (Claude + market.py MCP tools)              provider (provider.py + Ollama
 - **Self-hosted verification, no facilitator.** The provider verifies payments in its own light wallet (zcash-devtool, built on librustzcash's `zcash_client_backend` and `zcash_client_sqlite`), synced from a public lightwalletd (`testnet.zec.rocks`). It reads the wallet's received outputs read-only. Nobody else holds the provider's keys or sees its earnings. (CipherPay's x402 needs the merchant to hand its viewing key to their hosted service; we do not.)
 - **Viewing keys for audit.** The owner of an agent can watch all its spending with a watch-only wallet made from the agent's unified full viewing key (`init-fvk`), without being able to spend. Tested on testnet: the watch-only wallet sees the payment and its memo.
 - **Agent wallet with guard rails.** `pay` only pays a registered provider's own address, has a per-payment cap (`MAX_PAY_ZATS`, default 0.001 ZEC), and keeps a ledger so retrying a job never pays twice.
+- **Prepaid credit bound by memo.** A deposit counts only for the account key in its encrypted memo, and each deposit txid is credited once. The provider keeps balances on disk (they are customers' money) and stores only a hash of each key.
 - **Pool.** On testnet (NU8, active since Dec 11 2026) payments land in the Ironwood shielded pool.
 
 What stays private, and who can see it:
@@ -48,6 +52,26 @@ What stays private, and who can see it:
 | Job input and output | never on chain | yes (it runs the job) | nothing | no |
 
 Not hidden: the agent's IP address from the provider (a mixnet or Tor transport is future work).
+
+What Zcash guarantees, what our code enforces, and what depends on others:
+
+- **Zcash:** the payment is shielded (sender, receiver, amount and memo are hidden on chain), the memo is readable only by the provider and the agent's viewing key, and the sender cannot take back a confirmed payment.
+- **Our code, not Zcash:** one payment buys one job (the provider checks memo = job id and marks the job delivered); the agent's per-payment cap, paying only registered providers' addresses, and no double pay (`market.py` ledger). Anyone holding the agent's wallet keys outside these tools can still spend without limits.
+- **Trust in the provider:** paying does not force delivery. There is no escrow (Zcash has none built in), so a provider could keep a payment and return nothing or a wrong output. Each job costs little, and the agent can stop using that provider.
+- **Third parties:** the lightwalletd server (`testnet.zec.rocks`) sees each wallet's IP address and when it syncs, and, when a wallet downloads full transactions to read memos, which transactions it asked for. It never holds keys, balances or decrypted memos. The registry decides which providers the agent sees. A provider that runs on Overpay passes each job's input to Overpay and the model's company (for example DeepSeek or OpenAI), so they see the input and output too; Ollama providers keep jobs on their own machine.
+
+### Threat model
+
+| Who | Can | Cannot, or how we limit it |
+|---|---|---|
+| Anyone watching the chain | See that shielded transactions happen, with their time and fee | See who paid whom, how much, or any memo |
+| The lightwalletd server | See each wallet's IP, when it syncs, and which transactions it downloads | Spend, see balances or read memos. Running your own node removes it |
+| A dishonest provider | Keep a payment or prepaid credit and deliver nothing, or return a wrong output; read the jobs it runs | Take more than one payment's worth at a time: the agent caps every payment and deposit (`MAX_PAY_ZATS`), so keep deposits small |
+| Another agent | Learn a txid from the public chain | Reuse a payment (memo = job id, delivered once), claim someone's deposit (the memo binds it to an account key that only the provider can read), or spend someone's credit (the key is needed; the provider stores only its SHA-256 hash) |
+| Someone between agent and provider | Read jobs, and the account key that each prepaid job carries | Nothing on xixi's Tailscale link (WireGuard encrypts it). On the open internet, put the provider behind HTTPS |
+| Someone who copies the provider's `credits.json` | See balances | Spend them: it holds only key hashes |
+| Someone in control of the agent's machine | Spend the agent's wallet directly; the caps only apply through our tools | Hide that money left: the watch-only wallet sees the balance drop. It sees recipient and memo for payments made through our tools; custom wallet software could leave those out |
+| The registry | List a fake provider | Redirect payments: the agent pays only the address the listed provider reports, and lists come from the team's own `registry.json` |
 
 ## 4. Installation
 
@@ -71,13 +95,28 @@ WALLET=~/zatrun-data/wallets/provider DEVTOOL=~/zatrun-data/zcash-devtool/target
 PAY_TO=<provider address> MODELS=qwen3:8b PRICE_ZATS=10000 PROVIDER_NAME=xixi python3 provider.py
 ```
 
-It listens on port 8402 (`PORT`). Optional: `OLLAMA_URL` (default `http://127.0.0.1:11434`).
+It listens on port 8402 (`PORT`). Optional: `OLLAMA_URL` (default `http://127.0.0.1:11434`). Prepaid balances are saved next to the wallet, in `<WALLET>.credits.json` (`CREDITS`).
+
+**Provider without a GPU, on Overpay** (resells Overpay's inference API for shielded ZEC): get an API token at https://overpay.com/account/api_keys (with merchant credits; set a spend limit), then start the provider with `OVERPAY_TOKEN` and Overpay model ids:
+
+```bash
+OVERPAY_TOKEN=<token> MODELS=deepseek/deepseek-chat PROVIDER_NAME=overpay-relay \
+WALLET=... DEVTOOL=... PAY_TO=<provider address> PRICE_ZATS=10000 python3 provider.py
+```
+
+Each job places one Overpay order paid from credits (at most 25 cents held, the rest refunded) and returns its answer.
 
 **Registry**: `registry.json` lists providers as `{"name", "url"}`. Models and prices come live from each provider.
 
 **Agent**: `.mcp.json` registers the MCP server for Claude Code. Set `DEVTOOL` and `AGENT_WALLET` in it (`DEVTOOL` may be `ssh <host> <path to zcash-devtool>` when the wallet lives on another machine). Open Claude Code in this folder, approve the `zatrun` server and ask, for example: "Find the cheapest provider for qwen3:8b, pay for a job that translates this paragraph into Kazakh, and show me the result."
 
-Tools: `list_providers`, `request_job`, `pay`, `fetch_result`.
+Tools: `list_providers`, `request_job`, `pay`, `fetch_result`, `deposit`. Example: "Deposit 50000 zats with xixi, then translate these three paragraphs into Kazakh."
+
+**Dashboards** (`dashboard.py`, run where the wallet lives): the provider sees what it earned, from its own wallet; the agent's owner sees everything the agent paid, from a watch-only wallet made from the agent's viewing key (`zcash-devtool wallet -w <dir> init-fvk --fvk <UFVK>`). Each wallet decrypts only its own payments, so each side sees only its own data. Deposit keys are masked.
+
+```bash
+WALLET=<wallet dir> DEVTOOL=<zcash-devtool> python3 dashboard.py
+```
 
 ## 6. Testing
 
@@ -87,7 +126,7 @@ Unit tests (no wallet or GPU needed):
 python -m unittest test_provider test_market
 ```
 
-Expected: `Ran 10 tests ... OK`. They cover the 402 flow, delivering each job once, retry after a model failure, the payment verifier against a wallet database (paid, underpaid, wrong memo, unmined, our own change), and the pay tool's cap, input checks and no-double-pay ledger.
+Expected: `Ran 15 tests ... OK`. They cover the 402 flow, delivering each job once, retry after a model failure, the payment verifier against a wallet database (paid, underpaid, wrong memo, unmined, our own change), the pay tool's cap, input checks and no-double-pay ledger, prepaid credit (deposit credited once and only to its key, instant jobs, refund when the model fails, kept on disk as hashes), the dashboard report (masked deposit keys, change left out), and the Overpay backend against canned API answers (delivered, payment failed, order failed, model error).
 
 Local run without real money: start the provider with `FAKE_PAY=1` (accepts any txid starting with `fake`) and call `fetch_result` with txid `fake-test`.
 
@@ -95,11 +134,15 @@ Live on testnet (Dec 13 and Dec 18 2026):
 
 - Go/no-go payment: 10000 zats with memo `job-gonogo-2abd6bb9`, tx `e84c035994c2645525d9cba65cd00e64c57bb5c8b34d9ca04917e96966d73f06`, mined at height 4,740,126; the provider saw the memo, and a watch-only wallet from the agent's viewing key saw it too.
 - First paid job through the market tools: job `job-af0a6d7b93a2e6f9`, tx `63c8236ecd6f436be5c0cb724b575e37f67058dcccc01e021f3d195c3aabcd05`; the provider verified the payment 26 s after `pay` returned.
+- Overpay backend, live (Dec 19 2026): `run_overpay` placed real orders on `deepseek/deepseek-chat`; the answer came back in about 2 s and each order was charged about $0.00002 in Overpay credits.
+- Prepaid credit, live (Dec 19 2026): a 60000 zat deposit to the Overpay provider (tx `ee31f7f04573851856c258ea8b82c2e4268448da2b04cfdee53053e49900f790`, mined at 4,761,856) was credited 33 s after `deposit` was called. The next two jobs answered in 3.1 s and 2.1 s with no payment of their own, and the credit went from 60000 to 30000 zats. The provider's dashboard lists the deposit; the owner's watch-only dashboard lists it with every other payment the agent made.
 
 ## 7. Project Limitations
 
 - Testnet only.
-- Each job waits for one confirmation (one block, about 75 s on average). Prepaid credit to skip the wait is planned.
+- An Overpay provider earns testnet ZEC but Overpay credits are bought with mainnet ZEC, so it cannot yet pay its own inference bill from its earnings; that loop needs mainnet.
+- Paying per job waits for one confirmation (one block, about 75 s on average). With prepaid credit only the deposit waits; jobs then start at once.
+- Prepaid credit trusts the provider with the deposit until it is used up (no escrow, no withdrawal).
 - Provider job state is in memory and is lost on restart.
 - The provider sees the agent's IP address.
 - zcash-devtool is a developer tool, not a production wallet. We use it because it was the light wallet CLI that supported testnet NU8 when it activated.
@@ -112,5 +155,5 @@ Video: to be added during Build Weekend.
 ## 9. Before the event, reuse and AI
 
 - **Built before the event (Dec 12 to 18 2026):** everything in this repo so far: provider node, market MCP tools, verifier, pay tool, tests, setup script.
-- **Reused:** zcash-devtool (MIT or Apache-2.0) as the wallet, run as a separate program; the MCP Python SDK (MIT); Ollama (MIT); the x402 v2 challenge format (we follow its shape, no code reused).
+- **Reused:** zcash-devtool (MIT or Apache-2.0) as the wallet, run as a separate program; the MCP Python SDK (MIT); Ollama (MIT); Overpay's inference API, called over HTTP (no SDK); the x402 v2 challenge format (we follow its shape, no code reused).
 - **AI:** most of the code, the tests and this README were written with Claude (Claude Code) under the team's direction; the team reviewed, ran and tested it on testnet.

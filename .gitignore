@@ -7,3 +7,7 @@ node_modules/
 __pycache__/
 .venv/
 payments.json
+OVERPAY_TOKEN
+*.pdf
+credits.json
+accounts.json

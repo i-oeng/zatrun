@@ -12,6 +12,17 @@ Name: **zatrun** (pay zats, the smallest ZEC unit, per run). Repo: https://githu
 - Minimum to win: 80 for 1st, 70 for 2nd, 60 for 3rd.
 - Starting early is allowed. README must say what was built before the event, what was reused, and where AI wrote major parts.
 - Testnet is allowed ("Projects can use mainnet ... or testnet"). We use **testnet only**.
+- From the Telegram group and the rules file (hackmd.io/@zec/zbwmd, updated Dec 17), read Dec 19:
+  - **Demo video under 15 MB** (pinned in the Submit topic). Compress the recording. The video can be posted before the form is filled in.
+  - Mocked or simulated features must not be presented as complete: record with the real verifier, never `FAKE_PAY=1`.
+  - README must say what Zcash guarantees, what the app enforces, and what depends on servers or third parties (Zcash does not enforce spending policies).
+  - A Kazakhstan resident on the team submits the form; up to 3 teammate emails, each matching their Luma registration.
+  - Competition at 03:30 Dec 19: 3 submissions (Xiphos PQ prototype, Zeno ZNS over Nym, ZecGuard ZIP-321 checker), none in Payments.
+- Opening slides (Dec 19): pool is now $5,750 in ZEC plus $1,000 in Overpay credits, 27 prizes, six categories and **three** challenges. One category plus one challenge per project (second form entry, same repo, commit and video).
+  - **Overpay "Open for Business" challenge** ($400 / $200 / $100 in ZEC plus $500 / $300 / $200 credits; judge Blake Benthall is from Overpay): an AI product or service that accepts ZEC and uses Overpay's inference API; bonus if it runs itself and earns enough to cover its AI costs. Fits zatrun as an Overpay-backed provider. A working test payment counts.
+  - Overpay API: `https://overpay.com/api/v1`, `Authorization: Bearer <token>`, not OpenAI-compatible: `POST /orders` with the AI Inference `listing_id` and `buyer_note` = JSON string `{model, prompt}`, then poll `GET /orders/<id>` until `fulfillment_status` is `delivered`; text in `delivered_content`. Credits are bought with mainnet ZEC (min $1, `GET /merchant_credits/allowance_address`), so testnet earnings cannot pay for it.
+  - $50 Overpay credits per participant at overpay.com/zcash-build (GitHub account at least 30 days old, email, participant code), until Sun Dec 20 UTC.
+  - Zillions airdrop: first 500 registrants, claim within 24 hours via the email sent to the Luma address.
 
 ### Scoring and how we earn it
 
@@ -84,6 +95,9 @@ Zcash blocks take about 75 s. v1 waits for 1 confirmation per job (same rule Cip
 - Live: provider A runs on xixi (`~/zbuild/zatrun/provider.py`, wallet provider-a, log `~/zbuild/provider-a.log`, port 8402, reached over Tailscale at 100.66.162.70). Agent wallet stays on xixi; `market.py` reaches it with `DEVTOOL="ssh xixi ..."` (`.mcp.json`). Agent funds split into 10 notes (fan-out) so jobs can be paid back to back.
 - First paid job through the tools: tx `63c8236e...cd05`, verified 26 s after `pay`; model step failed only because Ollama on xixi was stopped (needs `sudo systemctl start ollama`).
 - Issues #2 to #6 assigned to LDR0101; #1 closed with the go/no-go result.
+- Dec 19: Overpay backend in `provider.py` (`OVERPAY_TOKEN`), live-tested from the laptop: $50 credits claimed (code `rocks50`), deepseek/deepseek-chat answers in about 2 s for about $0.00002 per order. Token file `OVERPAY_TOKEN` (one line `OVERPAY_TOKEN=...`) sits in the repo folder, gitignored. The Overpay provider must run where its devtool wallet is (xixi, wallet provider-b).
+- Dec 19, LDR0101's issues taken over: #4 prepaid credit in code (memo `credit-<32 hex key>`, not `credit:` because memos pass the ssh-safe pattern; `POST /credit`, jobs with `account` run at once; balances in `credits.json` as key hashes; agent tool `deposit`, keys in `accounts.json`, both gitignored). #5 `dashboard.py` (checked read-only on xixi's provider-a and agent-watch wallets). #6 threat model table in the README. 15 tests pass. Not yet live: needs the new `provider.py` on xixi and a real deposit. #2 and #3 are done in substance (real verifier; paid job verified), #3 still needs a run where the model answers.
+- Dec 19 live on xixi: provider-a (`xixi`, :8402, qwen3:8b, 10000 zats) restarted on the new code; provider-b (`overpay`, :8403, deepseek/deepseek-chat via Overpay, 15000 zats, token in `~/zbuild/overpay.env`, mode 600, log `~/zbuild/provider-b.log`). Both in `registry.json`. Live deposit 60000 zats credited in 33 s, two instant jobs in 2 to 3 s. Dashboards checked on provider-b and agent-watch. Ollama on xixi still inactive (needs sudo).
 
 ## Who does what
 
