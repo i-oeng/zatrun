@@ -1,28 +1,29 @@
-# Demo script (3 minutes, real testnet payments)
+# Demo video (2:56)
 
-Before recording:
+Posted in the Build Weekend Submission topic: https://t.me/zcashkz/595/1672
 
-- On xixi: `~/zbuild/run-providers.sh` (providers `xixi`, `overpay`, `overpay-2`), and check each `/info`.
-- Agent wallet has at least 0.1 TAZ spendable.
-- Rename `accounts.json` to `accounts.old.json` (it keeps the old credit keys). With no credit anywhere, step 2 pays per job and step 3 makes a fresh deposit.
-- Open Claude Code in the repo; the `zatrun` MCP server is approved. Never use `FAKE_PAY=1` (no mocked features).
-- English prompts read better on screen; deepseek-chat translates Kazakh well, llama-3.3-70b less so.
+Real payments on Zcash testnet, nothing mocked (never `FAKE_PAY=1`). The only cut inside the screen footage is one block wait, labelled on screen ("cut 31 s: waiting for one block"); nothing is sped up.
 
-| Time | Show | Say |
+| Time | Scene | On screen |
 |---|---|---|
-| 0:00 | Title, one line | Agents pay for compute; on public chains every payment shows who bought what from whom. zatrun: each job is paid in shielded ZEC, the memo is the job id. |
-| 0:20 | Prompt: "List the zatrun providers." | Three providers, live prices, addresses pinned in the registry. Two sell the same model at different prices. |
-| 0:35 | Prompt: "Translate 'The invoice is paid. Thank you.' into Kazakh with deepseek/deepseek-chat on the cheapest provider, at most 13000 zats." | The agent picks `overpay-2` (12000), gets the 402 with a `zcash:` link anyone can pay from a wallet, and pays in about 10 s. Cut the block wait and say so on screen ("one block, about a minute, cut"). The answer arrives. |
-| 1:30 | Prompt: "Deposit 60000 zats with overpay, then translate these three sentences into Kazakh one by one." | One deposit, one block, then each job answers in about 2 s. Show `credit_left_zats` falling. With auto top-up the credit refills in the background. |
-| 2:10 | Terminal on xixi: `dashboard.py` for `provider-c` and for `agent-watch` | The provider sees only its own income, and its sales next to Overpay's real cost per job. The owner's watch-only wallet sees everything the agent paid, and cannot spend. |
-| 2:40 | README section 3 table | On chain: no sender, receiver, amount or memo. Verification runs in the provider's own wallet, no third party. Close with the repo link. |
+| 0:00 | Opening, on camera | What zatrun is, the problem (agents pay on public chains or with cards), the solution |
+| 0:42 | Providers | Claude Code with the five zatrun MCP tools lists three live providers: `xixi` (own GPU, qwen3:8b, 10000 zats), `overpay-2` (12000) and `overpay` (15000), both reselling Overpay's inference API |
+| 0:56 | Pay per job | A Russian translation on the GPU provider: 402 Payment Required (10000 zats, memo = job id), one shielded payment, the block wait cut, the provider verifies in its own wallet, the answer and the txid |
+| 1:30 | Explorer | The same payment on testnet.zecblock.com: block, time and fee only; "All amounts, senders, and recipients are encrypted" |
+| 1:40 | Provider dashboard | overpay-2's own wallet: 13 jobs sold on prepaid credit for 0.00156 TAZ, next to the $0.000261 Overpay charged for them, about 2 s a job |
+| 1:59 | Owner dashboard | The watch-only wallet from the agent's viewing key: every payment with its memo; it cannot spend |
+| 2:11 | Close, on camera | Payments are checked in each provider's own light wallet; what was built before and during the weekend |
 
-Commands for the dashboard step (on xixi):
+The paid job: `job-5d5de1ae818238e8`, 10000 zats, block 4,765,495, txid `18d1d3da8909eaead80be56d39e49601618733f29643c5dc274bad01a1ee99c4`.
+
+Why the credit jobs are shown from the dashboard and not live: during recording on Dec 20, Overpay's inference API refused every model with `upstream_unavailable`, so the prepaid credit path is shown through the 13 credit jobs overpay-2 sold on Dec 19 and 20, read from its own wallet.
+
+How it was made: the screen part was captured with ffmpeg from a live Claude Code session (replies limited to the zatrun tools), captions added with ffmpeg; face and voice recorded in OBS over it; four spoken slips cut, then compressed to 6.3 MB.
+
+Dashboards (on the provider host):
 
 ```bash
 cd ~/zbuild/zatrun
 WALLET=~/zbuild/wallets/provider-c DEVTOOL=~/zbuild/zcash-devtool/target/release/zcash-devtool python3 dashboard.py
 WALLET=~/zbuild/wallets/agent-watch DEVTOOL=~/zbuild/zcash-devtool/target/release/zcash-devtool python3 dashboard.py
 ```
-
-Keep the video under 15 MB (for example 720p, `ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -crf 30 -preset slow -c:a aac -b:a 64k out.mp4`).

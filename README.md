@@ -181,7 +181,11 @@ Live on testnet (Dec 13 and Dec 18 2026):
 
 ## 8. Demo
 
-Video: to be added during Build Weekend.
+Video (2:56): https://t.me/zcashkz/595/1672
+
+Live on Zcash testnet, nothing mocked: Claude Code lists the providers, pays a GPU job in shielded ZEC and gets the answer, then the same payment on a public explorer and both dashboards. Scene list and timings: `DEMO.md`.
+
+The paid job in the video: `job-5d5de1ae818238e8`, 10000 zats, block 4,765,495, txid [`18d1d3da8909eaead80be56d39e49601618733f29643c5dc274bad01a1ee99c4`](https://testnet.zecblock.com/tx/18d1d3da8909eaead80be56d39e49601618733f29643c5dc274bad01a1ee99c4).
 
 ## 9. Before the event, reuse and AI
 
