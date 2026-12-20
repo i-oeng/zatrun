@@ -174,7 +174,11 @@ Live on testnet (Dec 13 and Dec 18 2026):
 - zcash.me returns mainnet addresses, so on testnet we pin addresses in `registry.json`; the zcash.me check is tested against canned answers only.
 - The ZIP-321 link is checked by our tests, not yet by paying it from a wallet app on testnet.
 - Prepaid credit trusts the provider with the deposit until it is used up (no escrow, no withdrawal).
-- Provider job state is in memory and is lost on restart.
+- Provider job state is in memory and is lost on restart; finished jobs are never pruned, so anyone can grow a provider's memory by opening unpaid jobs.
+- A delivered result is not kept: if the agent loses the response, asking again returns 409 and the paid output is gone.
+- A job on prepaid credit is charged the provider's current price; the agent's price cap is checked against `/info` cached for 30 s, so a price raised inside that window is charged in full. A prepaid request repeated after a timeout is charged again.
+- If a payment reaches the network but its txid is not recorded (ssh drops, unexpected wallet output, ledger write fails), retrying sends a second payment, still under `MAX_PAY_ZATS`.
+- Auto top-up gives up on a deposit after 240 s; if it confirms later, the next low balance sends a new deposit and the first one stays uncredited until `deposit` is called with its txid (it is in `payments.json`).
 - The provider sees the agent's IP address.
 - zcash-devtool is a developer tool, not a production wallet. We use it because it was the light wallet CLI that supported testnet NU8 when it activated.
 - The Zcash testnet split on Dec 11 2026 (NU8). Some faucets and explorers stayed on a fork; `testnet.zec.rocks` and the Valar faucet follow the canonical chain.
